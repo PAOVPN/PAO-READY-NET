@@ -666,14 +666,21 @@ fun PaoV2RayApp() {
                 )
             }
         ) { innerPadding ->
-            Column(
+            Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding)
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
             ) {
+                FallingStarsBackground(
+                    modifier = Modifier.fillMaxSize()
+                )
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
                 Spacer(modifier = Modifier.height(6.dp))
 
                 AnnouncementBar(
@@ -754,6 +761,7 @@ fun PaoV2RayApp() {
                 )
 
                 Spacer(modifier = Modifier.height(20.dp))
+                }
             }
         }
     }
@@ -1559,6 +1567,124 @@ fun VipExpirationBanner(expiresAt: String) {
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
+        }
+    }
+}
+
+private data class FallingStarSpec(
+    val startXFraction: Float,
+    val phaseOffset: Float,
+    val speedMultiplier: Float,
+    val radiusDp: Float,
+    val trailLengthDp: Float,
+    val maxAlpha: Float,
+    val colorType: Int,
+    val hasSparkle: Boolean
+)
+
+@Composable
+fun FallingStarsBackground(modifier: Modifier = Modifier) {
+    val stars = remember {
+        List(20) { index ->
+            val seed = (index * 37 + 13)
+            FallingStarSpec(
+                startXFraction = 0.08f + ((seed * 19) % 122) / 100f,
+                phaseOffset = ((seed * 23) % 100) / 100f,
+                speedMultiplier = if (index % 3 == 1) 2f else 1f,
+                radiusDp = 1.0f + ((seed * 11) % 12) / 10f,
+                trailLengthDp = 12f + ((seed * 17) % 18),
+                maxAlpha = 0.14f + ((seed * 7) % 14) / 100f,
+                colorType = when (index % 5) {
+                    1, 4 -> 1 // Soft cyan
+                    3 -> 2 // Soft neon green
+                    else -> 0 // Soft white
+                },
+                hasSparkle = index % 3 == 0
+            )
+        }
+    }
+
+    val infiniteTransition = rememberInfiniteTransition(label = "FallingStars")
+    val phase by infiniteTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 16000, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "FallingStarsPhase"
+    )
+
+    Canvas(modifier = modifier) {
+        val width = size.width
+        val height = size.height
+        if (width <= 0f || height <= 0f) return@Canvas
+
+        val travelY = height * 1.18f
+        val driftX = width * 0.42f
+
+        for (i in stars.indices) {
+            val star = stars[i]
+            val progress = (star.phaseOffset + phase * star.speedMultiplier) % 1f
+
+            val fadeIn = (progress * 6f).coerceIn(0f, 1f)
+            val fadeOut = ((1f - progress) * 4f).coerceIn(0f, 1f)
+            val alpha = star.maxAlpha * fadeIn * fadeOut
+            if (alpha <= 0.01f) continue
+
+            val cx = star.startXFraction * width - progress * driftX
+            val cy = -height * 0.08f + progress * travelY
+            if (cx < -40f || cx > width + 40f || cy < -40f || cy > height + 40f) continue
+
+            val baseColor = when (star.colorType) {
+                1 -> CyanBadge
+                2 -> NeonGreen
+                else -> Color.White
+            }
+
+            val radiusPx = star.radiusDp.dp.toPx()
+            val trailPx = star.trailLengthDp.dp.toPx()
+            val tailEndX = cx + trailPx * 0.34f
+            val tailEndY = cy - trailPx * 0.94f
+
+            drawLine(
+                color = baseColor.copy(alpha = alpha * 0.42f),
+                start = Offset(cx, cy),
+                end = Offset(tailEndX, tailEndY),
+                strokeWidth = radiusPx * 0.85f,
+                cap = StrokeCap.Round
+            )
+
+            drawCircle(
+                color = baseColor.copy(alpha = alpha * 0.24f),
+                radius = radiusPx * 2.7f,
+                center = Offset(cx, cy)
+            )
+
+            drawCircle(
+                color = baseColor.copy(alpha = alpha),
+                radius = radiusPx,
+                center = Offset(cx, cy)
+            )
+
+            if (star.hasSparkle) {
+                val cross = star.radiusDp.dp.toPx() * 2.8f
+                val stroke = (radiusPx * 0.55f).coerceAtLeast(1f)
+                drawLine(
+                    color = baseColor.copy(alpha = alpha * 0.55f),
+                    start = Offset(cx - cross, cy),
+                    end = Offset(cx + cross, cy),
+                    strokeWidth = stroke,
+                    cap = StrokeCap.Round
+                )
+                drawLine(
+                    color = baseColor.copy(alpha = alpha * 0.55f),
+                    start = Offset(cx, cy - cross),
+                    end = Offset(cx, cy + cross),
+                    strokeWidth = stroke,
+                    cap = StrokeCap.Round
+                )
+            }
         }
     }
 }

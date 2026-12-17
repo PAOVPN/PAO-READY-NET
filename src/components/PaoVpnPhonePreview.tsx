@@ -1292,8 +1292,10 @@ export function PaoVpnPhonePreview() {
         </button>
       </header>
 
-      {/* Main Scrollable Area */}
-      <div className="flex-1 px-4 pt-1 pb-3 flex flex-col min-h-0 overflow-y-auto dark-scroll">
+      {/* Main Scrollable Area with subtle falling stars backdrop */}
+      <div className="relative flex-1 min-h-0 flex flex-col overflow-hidden">
+        <FallingStarsBackground />
+        <div className="relative z-10 flex-1 px-4 pt-1 pb-3 flex flex-col min-h-0 overflow-y-auto dark-scroll">
         {/* 2. Announcement Marquee Banner */}
         <div className="w-full rounded-full bg-[#131B24] border border-[#1F2B38] overflow-hidden shrink-0">
           <div className="px-3 py-2 flex items-center gap-2">
@@ -1659,6 +1661,7 @@ export function PaoVpnPhonePreview() {
           <p className="mt-1 text-[10.5px] text-slate-400 text-center truncate max-w-full px-2">
             {powerCaption}
           </p>
+        </div>
         </div>
       </div>
 
@@ -3330,3 +3333,146 @@ function ToggleRow({
     </div>
   );
 }
+
+interface PreviewFallingStar {
+  startX: number;
+  phaseOffset: number;
+  speedMultiplier: number;
+  radius: number;
+  trailLength: number;
+  maxAlpha: number;
+  color: string;
+  hasSparkle: boolean;
+}
+
+function FallingStarsBackground() {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const palette = ['255, 255, 255', '0, 184, 212', '0, 230, 118'];
+    const stars: PreviewFallingStar[] = Array.from({ length: 20 }, (_, index) => {
+      const seed = index * 37 + 13;
+      const colorType = index % 5 === 1 || index % 5 === 4 ? 1 : index % 5 === 3 ? 2 : 0;
+      return {
+        startX: 0.08 + ((seed * 19) % 122) / 100,
+        phaseOffset: ((seed * 23) % 100) / 100,
+        speedMultiplier: index % 3 === 1 ? 2 : 1,
+        radius: 1.0 + ((seed * 11) % 12) / 10,
+        trailLength: 12 + ((seed * 17) % 18),
+        maxAlpha: 0.14 + ((seed * 7) % 14) / 100,
+        color: palette[colorType],
+        hasSparkle: index % 3 === 0,
+      };
+    });
+
+    let width = 0;
+    let height = 0;
+    let rafId = 0;
+    let startTime = performance.now();
+    const cycleMs = 16000;
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+
+    const updateSize = () => {
+      const parent = canvas.parentElement;
+      if (!parent) return;
+      const rect = parent.getBoundingClientRect();
+      width = rect.width;
+      height = rect.height;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      canvas.width = Math.max(1, Math.floor(width * dpr));
+      canvas.height = Math.max(1, Math.floor(height * dpr));
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    };
+
+    const drawFrame = (now: number) => {
+      if (width > 0 && height > 0) {
+        ctx.clearRect(0, 0, width, height);
+        const phase = prefersReducedMotion ? 0.35 : ((now - startTime) % cycleMs) / cycleMs;
+        const travelY = height * 1.18;
+        const driftX = width * 0.42;
+
+        for (let i = 0; i < stars.length; i += 1) {
+          const star = stars[i];
+          const raw = star.phaseOffset + phase * star.speedMultiplier;
+          const progress = raw - Math.floor(raw);
+          const fadeIn = Math.min(1, Math.max(0, progress * 6));
+          const fadeOut = Math.min(1, Math.max(0, (1 - progress) * 4));
+          const alpha = star.maxAlpha * fadeIn * fadeOut;
+          if (alpha <= 0.01) continue;
+
+          const cx = star.startX * width - progress * driftX;
+          const cy = -height * 0.08 + progress * travelY;
+          if (cx < -40 || cx > width + 40 || cy < -40 || cy > height + 40) continue;
+
+          const tailEndX = cx + star.trailLength * 0.34;
+          const tailEndY = cy - star.trailLength * 0.94;
+
+          ctx.lineCap = 'round';
+          ctx.beginPath();
+          ctx.strokeStyle = `rgba(${star.color}, ${(alpha * 0.42).toFixed(3)})`;
+          ctx.lineWidth = star.radius * 0.85;
+          ctx.moveTo(cx, cy);
+          ctx.lineTo(tailEndX, tailEndY);
+          ctx.stroke();
+
+          ctx.beginPath();
+          ctx.fillStyle = `rgba(${star.color}, ${(alpha * 0.24).toFixed(3)})`;
+          ctx.arc(cx, cy, star.radius * 2.7, 0, Math.PI * 2);
+          ctx.fill();
+
+          ctx.beginPath();
+          ctx.fillStyle = `rgba(${star.color}, ${alpha.toFixed(3)})`;
+          ctx.arc(cx, cy, star.radius, 0, Math.PI * 2);
+          ctx.fill();
+
+          if (star.hasSparkle) {
+            const cross = star.radius * 2.8;
+            ctx.beginPath();
+            ctx.strokeStyle = `rgba(${star.color}, ${(alpha * 0.55).toFixed(3)})`;
+            ctx.lineWidth = Math.max(1, star.radius * 0.55);
+            ctx.moveTo(cx - cross, cy);
+            ctx.lineTo(cx + cross, cy);
+            ctx.moveTo(cx, cy - cross);
+            ctx.lineTo(cx, cy + cross);
+            ctx.stroke();
+          }
+        }
+      }
+
+      if (!prefersReducedMotion) {
+        rafId = window.requestAnimationFrame(drawFrame);
+      }
+    };
+
+    updateSize();
+    const resizeObserver =
+      typeof ResizeObserver !== 'undefined' ? new ResizeObserver(updateSize) : null;
+    if (resizeObserver && canvas.parentElement) {
+      resizeObserver.observe(canvas.parentElement);
+    }
+
+    rafId = window.requestAnimationFrame(drawFrame);
+
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      resizeObserver?.disconnect();
+    };
+  }, []);
+
+  return (
+    <div
+      aria-hidden="true"
+      className="pointer-events-none absolute inset-0 z-0 overflow-hidden"
+    >
+      <canvas ref={canvasRef} className="w-full h-full block" />
+    </div>
+  );
+}
+
