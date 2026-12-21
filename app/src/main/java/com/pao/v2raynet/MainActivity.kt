@@ -168,6 +168,7 @@ import com.pao.v2raynet.core.SecurityGuard
 import com.pao.v2raynet.core.SlowDnsTunnelManager
 import com.pao.v2raynet.core.TunnelState
 import com.pao.v2raynet.core.VpnRuntimeState
+import com.pao.v2raynet.core.ZiVpnTunnelManager
 import com.pao.v2raynet.data.ServerNode
 import com.pao.v2raynet.data.ServerRepository
 import com.pao.v2raynet.data.VipImportResult
@@ -1366,7 +1367,7 @@ fun TopHeaderBar(
                 }
                 Spacer(modifier = Modifier.height(1.dp))
                 Text(
-                    text = "Xray • SSH • SlowDNS",
+                    text = "Xray • SSH • SlowDNS • ZiVPN",
                     color = TextSecondary,
                     fontSize = 11.sp,
                     maxLines = 1,
@@ -1511,10 +1512,10 @@ private fun CountryFlagBadge(
 }
 
 private fun maskedNodeSubtitle(server: ServerNode): String {
-    return if (server.protocol == VpnProtocol.SLOWDNS) {
-        "SlowDNS • Protected Config"
-    } else {
-        "V2Ray • Protected"
+    return when (server.protocol) {
+        VpnProtocol.SLOWDNS -> "SlowDNS • Protected Config"
+        VpnProtocol.ZIVPN -> "ZiVPN UDP • Protected Config"
+        else -> "V2Ray • Protected"
     }
 }
 
@@ -2601,7 +2602,11 @@ fun AddImportServerBottomSheet(
         mutableStateOf(editingNode?.username ?: "")
     }
     var sshPassword by remember(editingNode) {
-        val initialPass = if (editingNode?.protocol == VpnProtocol.SSH || editingNode?.protocol == VpnProtocol.SLOWDNS) {
+        val initialPass = if (
+            editingNode?.protocol == VpnProtocol.SSH ||
+            editingNode?.protocol == VpnProtocol.SLOWDNS ||
+            editingNode?.protocol == VpnProtocol.ZIVPN
+        ) {
             editingNode.password.orEmpty()
         } else {
             ""
@@ -2643,6 +2648,22 @@ fun AddImportServerBottomSheet(
     }
     var detectedSimDnsList by remember {
         mutableStateOf<List<String>>(emptyList())
+    }
+
+    // ZiVPN UDP (Hysteria) state
+    var zivpnPortSpec by remember(editingNode) {
+        mutableStateOf(
+            if (editingNode?.protocol == VpnProtocol.ZIVPN) {
+                editingNode.portRange?.takeIf { it.isNotBlank() } ?: editingNode.port.toString()
+            } else {
+                ZiVpnTunnelManager.DEFAULT_PORT.toString()
+            }
+        )
+    }
+    var zivpnObfs by remember(editingNode) {
+        mutableStateOf(
+            editingNode?.obfs?.takeIf { it.isNotBlank() } ?: ZiVpnTunnelManager.DEFAULT_OBFS
+        )
     }
 
     val openConfigFileLauncher = rememberLauncherForActivityResult(
@@ -2726,7 +2747,7 @@ fun AddImportServerBottomSheet(
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "VLESS • VMess • Shadowsocks • SSH WS • SlowDNS • .pao/.vip",
+                        text = "VLESS • VMess • Shadowsocks • SSH WS • SlowDNS • ZiVPN UDP • .pao/.vip",
                         color = TextSecondary,
                         fontSize = 11.sp
                     )
@@ -2813,7 +2834,7 @@ fun AddImportServerBottomSheet(
                             },
                             placeholder = {
                                 Text(
-                                    "vless://uuid@host:80?type=ws&security=none&host=cdn.host#VLESS-80\nssh://user:pass@host:80?proxy=cdn.host:80#SSH-WS\nslowdns://ns.example.com?dns=1.1.1.1:53&mode=udp&pubkey=KEY#SlowDNS",
+                                    "vless://uuid@host:80?type=ws&security=none&host=cdn.host#VLESS-80\nssh://user:pass@host:80?proxy=cdn.host:80#SSH-WS\nslowdns://ns.example.com?dns=1.1.1.1:53&mode=udp&pubkey=KEY#SlowDNS\nzivpn://pass@vps.ip:5667?obfs=zivpn#ZiVPN-UDP",
                                     color = TextMuted,
                                     fontSize = 11.sp
                                 )
@@ -2998,7 +3019,7 @@ fun AddImportServerBottomSheet(
                             modifier = Modifier.fillMaxWidth()
                         )
 
-                        if (selectedProtocol != VpnProtocol.SLOWDNS) {
+                        if (selectedProtocol != VpnProtocol.SLOWDNS && selectedProtocol != VpnProtocol.ZIVPN) {
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 OutlinedTextField(
                                     value = serverHost,
@@ -3059,6 +3080,98 @@ fun AddImportServerBottomSheet(
                                     }
                                 }
                             }
+                        }
+
+                        if (selectedProtocol == VpnProtocol.ZIVPN) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedTextField(
+                                    value = serverHost,
+                                    onValueChange = { serverHost = it },
+                                    label = { Text("Server IP / Host", color = TextSecondary, fontSize = 11.sp) },
+                                    placeholder = { Text("vps.example.com or 1.2.3.4", color = TextMuted, fontSize = 11.sp) },
+                                    colors = fieldColors,
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1.5f)
+                                )
+                                OutlinedTextField(
+                                    value = zivpnPortSpec,
+                                    onValueChange = { zivpnPortSpec = it.filter { ch -> ch.isDigit() || ch == '-' }.take(11) },
+                                    label = { Text("Port / Range", color = TextSecondary, fontSize = 11.sp) },
+                                    placeholder = { Text("5667 or 6000-19999", color = TextMuted, fontSize = 10.sp) },
+                                    colors = fieldColors,
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    text = "Quick ZiVPN Port",
+                                    color = TextSecondary,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    listOf("5667", "6000-19999", "36712").forEach { qp ->
+                                        FilterChipButton(
+                                            label = qp,
+                                            selected = zivpnPortSpec == qp,
+                                            onClick = { zivpnPortSpec = qp }
+                                        )
+                                    }
+                                }
+                            }
+
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedTextField(
+                                    value = sshPassword,
+                                    onValueChange = { sshPassword = it },
+                                    label = { Text("Password (auth_str)", color = TextSecondary, fontSize = 11.sp) },
+                                    placeholder = { Text("ZiVPN password", color = TextMuted, fontSize = 11.sp) },
+                                    visualTransformation = if (showSshPassword) {
+                                        VisualTransformation.None
+                                    } else {
+                                        PasswordVisualTransformation()
+                                    },
+                                    trailingIcon = {
+                                        IconButton(onClick = { showSshPassword = !showSshPassword }) {
+                                            Icon(
+                                                imageVector = if (showSshPassword) {
+                                                    Icons.Rounded.VisibilityOff
+                                                } else {
+                                                    Icons.Rounded.Visibility
+                                                },
+                                                contentDescription = "Toggle ZiVPN Password Visibility",
+                                                tint = TextSecondary,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    },
+                                    colors = fieldColors,
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1.3f)
+                                )
+                                OutlinedTextField(
+                                    value = zivpnObfs,
+                                    onValueChange = { zivpnObfs = it },
+                                    label = { Text("Obfs", color = TextSecondary, fontSize = 11.sp) },
+                                    placeholder = { Text("zivpn", color = TextMuted, fontSize = 11.sp) },
+                                    colors = fieldColors,
+                                    singleLine = true,
+                                    modifier = Modifier.weight(0.9f)
+                                )
+                            }
+
+                            Text(
+                                text = "Runs libhysteria.so with zivpn_client.json (SOCKS5 127.0.0.1:10808, up/down 100 Mbps, DNS 8.8.8.8 / 1.1.1.1, VPS IP excluded from TUN).",
+                                color = TextMuted,
+                                fontSize = 10.sp
+                            )
                         }
 
                         if (selectedProtocol == VpnProtocol.SLOWDNS) {
@@ -3234,6 +3347,8 @@ fun AddImportServerBottomSheet(
                                     modifier = Modifier.weight(1.2f)
                                 )
                             }
+                        } else if (selectedProtocol == VpnProtocol.ZIVPN) {
+                            // Dedicated ZiVPN UDP inputs are rendered above
                         } else if (selectedProtocol == VpnProtocol.SSH) {
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 OutlinedTextField(
@@ -3579,6 +3694,45 @@ fun AddImportServerBottomSheet(
 
                         Button(
                             onClick = {
+                                if (selectedProtocol == VpnProtocol.ZIVPN) {
+                                    val cleanHost = serverHost.trim()
+                                    val cleanPass = sshPassword.trim()
+                                    val cleanObfs = zivpnObfs.trim().ifBlank { ZiVpnTunnelManager.DEFAULT_OBFS }
+                                    val rawPortSpec = zivpnPortSpec.trim().ifBlank { ZiVpnTunnelManager.DEFAULT_PORT.toString() }
+                                    if (cleanHost.isBlank()) {
+                                        formError = "Please enter Server IP / Host"
+                                        return@Button
+                                    }
+                                    if (!ZiVpnTunnelManager.isValidPortSpec(rawPortSpec)) {
+                                        formError = "Port must be 1-65535 or a range like 6000-19999"
+                                        return@Button
+                                    }
+                                    if (cleanPass.isBlank()) {
+                                        formError = "Please enter ZiVPN Password (auth_str)"
+                                        return@Button
+                                    }
+                                    val (primaryPort, normalizedSpec) = ZiVpnTunnelManager.normalizePortSpec(rawPortSpec)
+                                    val resolvedName = serverName.trim().ifBlank { "ZiVPN $cleanHost" }
+                                    val resolvedCode = ServerRepository.detectCountryCode(resolvedName, cleanHost, editingNode?.countryCode)
+                                    val node = ServerNode(
+                                        id = editingNode?.id ?: "custom-${System.currentTimeMillis()}",
+                                        name = resolvedName,
+                                        countryCode = resolvedCode,
+                                        countryName = resolvedCode.ifBlank { "UN" }.uppercase(),
+                                        protocol = VpnProtocol.ZIVPN,
+                                        host = cleanHost,
+                                        port = primaryPort,
+                                        portRange = if (normalizedSpec.contains('-')) normalizedSpec else null,
+                                        password = cleanPass,
+                                        obfs = cleanObfs,
+                                        subtitle = "ZiVPN UDP • :$normalizedSpec • obfs=$cleanObfs",
+                                        pingMs = editingNode?.pingMs ?: 0,
+                                        isProtected = editingNode?.isProtected ?: false,
+                                        isCustom = true
+                                    )
+                                    onSaveServers(listOf(node))
+                                    return@Button
+                                }
                                 if (selectedProtocol == VpnProtocol.SLOWDNS) {
                                     val cleanResolver = slowDnsResolver.trim()
                                     val cleanNs = slowDnsNameserver.trim()
@@ -4713,7 +4867,7 @@ fun DeveloperLogsDialog(
                             val color = when (entry.level) {
                                 "OK" -> NeonGreen
                                 "WARN" -> DisconnectedRed
-                                "CORE", "SLOWDNS" -> CyanBadge
+                                "CORE", "SLOWDNS", "ZIVPN" -> CyanBadge
                                 else -> TextSecondary
                             }
                             Text(

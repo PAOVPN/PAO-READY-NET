@@ -57,7 +57,9 @@ import {
   importVipConfig,
   isDateExpired,
   isSupportedProtocol,
+  isValidZiVpnPortSpec,
   normalizeSlowDnsMode,
+  normalizeZiVpnPortSpec,
   parseSubscriptionPayloadAsync,
   verifyAdminPassword,
 } from '../data/vpnServers';
@@ -165,9 +167,9 @@ function loadInitialRemoteBundle(customCount: number): CachedRemoteBundle {
 }
 
 function maskedServerSubtitle(node: ServerNode): string {
-  return node.protocol === 'SlowDNS'
-    ? 'SlowDNS • Protected Config'
-    : 'V2Ray • Protected';
+  if (node.protocol === 'SlowDNS') return 'SlowDNS • Protected Config';
+  if (node.protocol === 'ZiVPN UDP') return 'ZiVPN UDP • Protected Config';
+  return 'V2Ray • Protected';
 }
 
 export function PaoVpnPhonePreview() {
@@ -281,6 +283,10 @@ export function PaoVpnPhonePreview() {
   const [manualDnsResolver, setManualDnsResolver] = useState('1.1.1.1:53');
   const [manualDnsMode, setManualDnsMode] = useState<'udp' | 'doh' | 'dot'>('udp');
   const [manualNameserver, setManualNameserver] = useState('');
+
+  // ZiVPN UDP (Hysteria) state
+  const [manualZiVpnPortSpec, setManualZiVpnPortSpec] = useState('5667');
+  const [manualZiVpnObfs, setManualZiVpnObfs] = useState('zivpn');
 
   // Split Tunneling & Settings toggles
   const [splitBanking, setSplitBanking] = useState(true);
@@ -703,7 +709,11 @@ export function PaoVpnPhonePreview() {
       setManualVmessSec(nodeToEdit.vmessSecurity || 'auto');
       setManualSshUser(nodeToEdit.username || '');
       setManualSshPass(
-        nodeToEdit.protocol === 'SSH WS' || nodeToEdit.protocol === 'SlowDNS' ? rawPass : ''
+        nodeToEdit.protocol === 'SSH WS' ||
+          nodeToEdit.protocol === 'SlowDNS' ||
+          nodeToEdit.protocol === 'ZiVPN UDP'
+          ? rawPass
+          : ''
       );
       setManualProxyHost(nodeToEdit.proxyHost || '');
       setManualProxyPort(nodeToEdit.proxyPort ? String(nodeToEdit.proxyPort) : '');
@@ -716,6 +726,12 @@ export function PaoVpnPhonePreview() {
       setManualNameserver(
         nodeToEdit.nameserver || (nodeToEdit.protocol === 'SlowDNS' ? nodeToEdit.host : '')
       );
+      setManualZiVpnPortSpec(
+        nodeToEdit.protocol === 'ZiVPN UDP'
+          ? nodeToEdit.portRange || String(nodeToEdit.port || 5667)
+          : '5667'
+      );
+      setManualZiVpnObfs(nodeToEdit.obfs || 'zivpn');
     } else {
       setEditingNode(null);
       setCustomTab(tab);
@@ -874,7 +890,35 @@ export function PaoVpnPhonePreview() {
       setTotalUp(0);
       const activeNode = selectedServer;
 
-      if (activeNode.protocol === 'SlowDNS') {
+      if (activeNode.protocol === 'ZiVPN UDP') {
+        const portSpec = activeNode.portRange || String(activeNode.port || 5667);
+        const obfs = activeNode.obfs || 'zivpn';
+        appendLog(
+          'ZIVPN',
+          `[1/3] Generated cacheDir/zivpn_client.json (server=${activeNode.host}:${portSpec}, obfs=${obfs}, up/down=100Mbps, socks5=127.0.0.1:10808)`
+        );
+
+        const t1 = window.setTimeout(() => {
+          appendLog(
+            'ZIVPN',
+            'Running libhysteria.so client -c zivpn_client.json • SOCKS5 listening on 127.0.0.1:10808'
+          );
+        }, 550);
+
+        const t2 = window.setTimeout(() => {
+          appendLog(
+            'INFO',
+            `[2/3] VpnService.Builder (DNS 8.8.8.8 / 1.1.1.1, excluded VPS IP ${activeNode.host}) -> TProxyService (hev-socks5-tunnel)`
+          );
+          setConnectionState('CONNECTED');
+          appendLog(
+            'OK',
+            `[3/3] Connected to ${activeNode.name} (ZiVPN UDP :${portSpec}) • hev-socks5-tunnel active`
+          );
+        }, 1350);
+
+        timersRef.current.push(t1, t2);
+      } else if (activeNode.protocol === 'SlowDNS') {
         const resolver = activeNode.dnsResolver || '1.1.1.1:53';
         const mode = normalizeSlowDnsMode(activeNode.dnsMode, resolver);
         const flag = mode === 'doh' ? '-doh' : mode === 'dot' ? '-dot' : '-udp';
@@ -1004,6 +1048,50 @@ export function PaoVpnPhonePreview() {
   };
 
   const handleSaveManualNode = () => {
+    if (manualProtocol === 'ZiVPN UDP') {
+      const cleanHost = manualHost.trim();
+      const cleanPass = manualSshPass.trim();
+      const cleanObfs = manualZiVpnObfs.trim() || 'zivpn';
+      const rawSpec = manualZiVpnPortSpec.trim() || '5667';
+      if (!cleanHost) {
+        setFormError('Please enter Server IP / Host.');
+        return;
+      }
+      if (!isValidZiVpnPortSpec(rawSpec)) {
+        setFormError('Port must be 1-65535 or a range like 6000-19999.');
+        return;
+      }
+      if (!cleanPass) {
+        setFormError('Please enter ZiVPN Password (auth_str).');
+        return;
+      }
+      const { primaryPort, spec, isRange } = normalizeZiVpnPortSpec(rawSpec);
+      const sub = `ZiVPN UDP • :${spec} • obfs=${cleanObfs}`;
+      const resolvedName = manualName.trim() || `ZiVPN ${cleanHost}`;
+      const resolvedCode = detectCountryCode(resolvedName, cleanHost, editingNode?.countryCode);
+      const node: ServerNode = {
+        id: editingNode?.id || `custom-${Date.now()}`,
+        name: resolvedName,
+        countryCode: resolvedCode,
+        countryName: (resolvedCode || 'UN').toUpperCase(),
+        protocol: 'ZiVPN UDP',
+        protocolKey: 'zivpn',
+        badgeLabel: 'ZIVPN',
+        port: primaryPort,
+        portRange: isRange ? spec : undefined,
+        host: cleanHost,
+        password: cleanPass,
+        obfs: cleanObfs,
+        subtitle: sub,
+        info: sub,
+        pingMs: editingNode?.pingMs ?? 0,
+        isProtected: editingNode?.isProtected ?? false,
+        isCustom: true,
+      };
+      saveCustomNodes([node]);
+      return;
+    }
+
     if (manualProtocol === 'SlowDNS') {
       const cleanResolver = manualDnsResolver.trim();
       const cleanNs = manualNameserver.trim();
@@ -1268,7 +1356,7 @@ export function PaoVpnPhonePreview() {
               )}
             </div>
             <p className="text-[10px] text-slate-400 truncate">
-              Xray • SSH • SlowDNS
+              Xray • SSH • SlowDNS • ZiVPN
             </p>
           </div>
         </div>
@@ -1723,7 +1811,7 @@ export function PaoVpnPhonePreview() {
                   {editingNode ? 'Edit Server Configuration' : 'Add / Import Server'}
                 </h2>
                 <p className="text-[11px] text-slate-400 truncate">
-                  VLESS · VMess · Shadowsocks · SSH WS · SlowDNS · .pao/.vip
+                  VLESS · VMess · Shadowsocks · SSH WS · SlowDNS · ZiVPN UDP · .pao/.vip
                 </p>
               </div>
               <button
@@ -1779,7 +1867,8 @@ export function PaoVpnPhonePreview() {
                     <span className="font-mono text-slate-200">vmess://</span>,{' '}
                     <span className="font-mono text-slate-200">ss://</span>,{' '}
                     <span className="font-mono text-slate-200">ssh://</span>,{' '}
-                    <span className="font-mono text-slate-200">slowdns://</span>, or{' '}
+                    <span className="font-mono text-slate-200">slowdns://</span>,{' '}
+                    <span className="font-mono text-slate-200">zivpn://</span>, or{' '}
                     <span className="font-mono text-slate-200">paolock://</span> links.
                   </p>
                   <textarea
@@ -1789,7 +1878,7 @@ export function PaoVpnPhonePreview() {
                       setUriInput(e.target.value);
                       setFormError(null);
                     }}
-                    placeholder="vless://uuid@host:80?type=ws&security=none&host=cdn.host#VLESS-80&#10;ssh://user:pass@host:80?proxy=cdn.host:80#SSH-WS&#10;slowdns://ns.example.com?dns=1.1.1.1:53&mode=udp&pubkey=KEY#SlowDNS"
+                    placeholder="vless://uuid@host:80?type=ws&security=none&host=cdn.host#VLESS-80&#10;ssh://user:pass@host:80?proxy=cdn.host:80#SSH-WS&#10;slowdns://ns.example.com?dns=1.1.1.1:53&mode=udp&pubkey=KEY#SlowDNS&#10;zivpn://pass@vps.ip:5667?obfs=zivpn#ZiVPN-UDP"
                     className="w-full rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none p-2.5 text-[11px] font-mono text-slate-100 placeholder:text-slate-600"
                   />
                   <div className="grid grid-cols-5 gap-2">
@@ -1899,7 +1988,7 @@ export function PaoVpnPhonePreview() {
                     className="w-full rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-xs text-slate-100 placeholder:text-slate-600"
                   />
 
-                  {manualProtocol !== 'SlowDNS' && (
+                  {manualProtocol !== 'SlowDNS' && manualProtocol !== 'ZiVPN UDP' && (
                     <>
                       <div className="grid grid-cols-3 gap-2">
                         <input
@@ -1942,7 +2031,89 @@ export function PaoVpnPhonePreview() {
                     </>
                   )}
 
-                  {manualProtocol === 'SlowDNS' ? (
+                  {manualProtocol === 'ZiVPN UDP' ? (
+                    <>
+                      <div className="grid grid-cols-3 gap-2">
+                        <input
+                          type="text"
+                          value={manualHost}
+                          onChange={(e) => setManualHost(e.target.value)}
+                          placeholder="Server IP / Host"
+                          className="col-span-2 rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-600"
+                        />
+                        <input
+                          type="text"
+                          value={manualZiVpnPortSpec}
+                          onChange={(e) =>
+                            setManualZiVpnPortSpec(
+                              e.target.value.replace(/[^\d-]/g, '').slice(0, 11)
+                            )
+                          }
+                          placeholder="5667"
+                          className="rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-600"
+                        />
+                      </div>
+
+                      <div>
+                        <div className="text-[10px] font-semibold text-slate-400 mb-1">
+                          Quick ZiVPN Port
+                        </div>
+                        <div className="flex items-center gap-1.5 overflow-x-auto dark-scroll pb-1">
+                          {['5667', '6000-19999', '36712'].map((qp) => (
+                            <button
+                              key={qp}
+                              type="button"
+                              onClick={() => setManualZiVpnPortSpec(qp)}
+                              className={`px-2.5 py-1 rounded-full text-[10px] font-bold font-mono whitespace-nowrap transition-colors ${
+                                manualZiVpnPortSpec === qp
+                                  ? 'bg-[#00E676] text-[#0B1015]'
+                                  : 'bg-[#131B24] text-slate-300 border border-[#1F2B38] hover:border-[#00E676]/50'
+                              }`}
+                            >
+                              {qp}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-5 gap-2">
+                        <div className="relative col-span-3">
+                          <input
+                            type={showSshPass ? 'text' : 'password'}
+                            value={manualSshPass}
+                            onChange={(e) => setManualSshPass(e.target.value)}
+                            placeholder="Password (auth_str)"
+                            className="w-full rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 pr-8 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-600"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowSshPass((v) => !v)}
+                            className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200"
+                          >
+                            {showSshPass ? (
+                              <EyeOff className="w-3.5 h-3.5" />
+                            ) : (
+                              <Eye className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                        </div>
+                        <input
+                          type="text"
+                          value={manualZiVpnObfs}
+                          onChange={(e) => setManualZiVpnObfs(e.target.value)}
+                          placeholder="zivpn"
+                          className="col-span-2 rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-600"
+                        />
+                      </div>
+
+                      <p className="text-[10px] text-slate-500 leading-snug">
+                        Runs <span className="font-mono text-slate-400">libhysteria.so</span> with{' '}
+                        <span className="font-mono text-slate-400">zivpn_client.json</span> (SOCKS5{' '}
+                        <span className="font-mono text-slate-400">127.0.0.1:10808</span>, DNS{' '}
+                        <span className="font-mono text-slate-400">8.8.8.8 / 1.1.1.1</span>, VPS IP excluded).
+                      </p>
+                    </>
+                  ) : manualProtocol === 'SlowDNS' ? (
                     <>
                       <div>
                         <div className="text-[10px] font-semibold text-slate-400 mb-1">
@@ -2894,7 +3065,9 @@ export function PaoVpnPhonePreview() {
                           ? 'text-[#00E676]'
                           : entry.level === 'WARN'
                             ? 'text-[#FF3B30]'
-                            : entry.level === 'CORE' || entry.level === 'SLOWDNS'
+                            : entry.level === 'CORE' ||
+                                entry.level === 'SLOWDNS' ||
+                                entry.level === 'ZIVPN'
                               ? 'text-[#00B8D4]'
                               : 'text-slate-400'
                       }

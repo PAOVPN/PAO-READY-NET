@@ -73,7 +73,7 @@ android {
 
     packaging {
         jniLibs {
-            // Extracts libhev-socks5-tunnel.so and libv2ray native libraries to nativeLibraryDir
+            // Extracts libhev-socks5-tunnel.so, libdnstt.so, libhysteria.so, and libv2ray to nativeLibraryDir
             useLegacyPackaging = true
         }
         resources {
@@ -1060,8 +1060,9 @@ object ConfigGenerator {
             }
 
             VpnProtocol.SSH,
-            VpnProtocol.SLOWDNS -> {
-                // SSH WS and SlowDNS tunnels are handled directly on 127.0.0.1:10808 (not Xray-core).
+            VpnProtocol.SLOWDNS,
+            VpnProtocol.ZIVPN -> {
+                // SSH WS, SlowDNS, and ZiVPN UDP tunnels are handled directly on 127.0.0.1:10808 (not Xray-core).
                 // Provide a valid fallback outbound to satisfy exhaustive enum handling in Xray JSON generation.
                 outbound.addProperty("protocol", "freedom")
                 outbound.add("settings", JsonObject().apply {
@@ -3275,6 +3276,314 @@ class SlowDnsTunnelManager(private val vpnService: VpnService) {
 }
 `;
 
+export const ZIVPN_TUNNEL_MANAGER_KT = `package com.pao.v2raynet.core
+
+import android.net.VpnService
+import android.os.Build
+import com.google.gson.JsonObject
+import com.pao.v2raynet.data.ServerNode
+import java.io.File
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Manages ZiVPN UDP (\`zahidbd2/udp-zivpn\`) tunnels using the native \`libhysteria.so\` binary
+ * extracted into \`applicationInfo.nativeLibraryDir\`:
+ * 1. Writes \`zivpn_client.json\` in \`cacheDir\` with server, obfs, auth_str, insecure,
+ *    bandwidth caps (100 Mbps up/down), and local SOCKS5 listener on \`127.0.0.1:10808\`.
+ * 2. Executes \`\${applicationInfo.nativeLibraryDir}/libhysteria.so client -c <config>\`.
+ * 3. Streams process output (stdout + stderr) into [VpnRuntimeState] Developer Logs.
+ * 4. Provides VPS IP resolution & IPv4 CIDR exclusion helpers so VPN TUN never loops
+ *    ZiVPN UDP packets back into \`tun0\`.
+ */
+class ZiVpnTunnelManager(private val vpnService: VpnService) {
+
+    @Volatile
+    private var hysteriaProcess: Process? = null
+
+    @Volatile
+    private var logThread: Thread? = null
+
+    @Volatile
+    var resolvedServerIp: String? = null
+        private set
+
+    private val running = AtomicBoolean(false)
+
+    fun isAlive(): Boolean = running.get() && (hysteriaProcess?.isAlive == true)
+
+    fun start(node: ServerNode, preResolvedIp: String? = null) {
+        stop()
+
+        val cleanHost = node.host.trim()
+        if (cleanHost.isBlank()) {
+            throw IllegalArgumentException("Server IP / Host is required for ZiVPN UDP")
+        }
+
+        val portSpec = normalizePortSpec(node.portRange?.takeIf { it.isNotBlank() } ?: node.port.toString()).second
+        val password = node.password?.trim().orEmpty()
+        if (password.isBlank()) {
+            throw IllegalArgumentException("Password (auth_str) is required for ZiVPN UDP")
+        }
+        val obfs = node.obfs?.trim()?.takeIf { it.isNotBlank() } ?: DEFAULT_OBFS
+
+        resolvedServerIp = preResolvedIp?.takeIf { it.isNotBlank() } ?: resolveServerIp(cleanHost)
+
+        val binaryFile = File(vpnService.applicationInfo.nativeLibraryDir, HYSTERIA_BINARY_NAME)
+        if (!binaryFile.exists()) {
+            throw IllegalStateException(
+                "$HYSTERIA_BINARY_NAME not found in \${vpnService.applicationInfo.nativeLibraryDir}. " +
+                    "Build APK with ZiVPN Hysteria download step enabled."
+            )
+        }
+        if (!binaryFile.canExecute()) {
+            binaryFile.setExecutable(true, false)
+        }
+
+        val configFile = writeClientConfig(
+            host = cleanHost,
+            portSpec = portSpec,
+            obfs = obfs,
+            password = password
+        )
+
+        val cmd = listOf(
+            binaryFile.absolutePath,
+            "client",
+            "-c",
+            configFile.absolutePath
+        )
+
+        VpnRuntimeState.appendLog(
+            "ZIVPN",
+            "Starting $HYSTERIA_BINARY_NAME client -c \${configFile.name} (server=$cleanHost:$portSpec, obfs=$obfs)"
+        )
+
+        val process = ProcessBuilder(cmd)
+            .redirectErrorStream(true)
+            .start()
+        hysteriaProcess = process
+        running.set(true)
+
+        val recentOutput = StringBuilder()
+        logThread = Thread({
+            try {
+                process.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+                    var line = reader.readLine()
+                    while (line != null) {
+                        val trimmed = line.trim()
+                        if (trimmed.isNotEmpty()) {
+                            synchronized(recentOutput) {
+                                if (recentOutput.length < 1024) {
+                                    if (recentOutput.isNotEmpty()) recentOutput.append(" | ")
+                                    recentOutput.append(trimmed)
+                                }
+                            }
+                            VpnRuntimeState.appendLog("ZIVPN", trimmed)
+                        }
+                        line = reader.readLine()
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        }, "zivpn-log-reader").apply {
+            isDaemon = true
+            start()
+        }
+
+        waitForSocksListener(process, recentOutput)
+    }
+
+    private fun writeClientConfig(
+        host: String,
+        portSpec: String,
+        obfs: String,
+        password: String
+    ): File {
+        vpnService.cacheDir.mkdirs()
+        val formattedServer = if (host.contains(':') && !host.startsWith("[")) {
+            "[$host]:$portSpec"
+        } else {
+            "$host:$portSpec"
+        }
+
+        val json = JsonObject().apply {
+            addProperty("server", formattedServer)
+            addProperty("obfs", obfs)
+            addProperty("auth_str", password)
+            addProperty("insecure", true)
+            addProperty("up_mbps", DEFAULT_UP_MBPS)
+            addProperty("down_mbps", DEFAULT_DOWN_MBPS)
+            add("socks5", JsonObject().apply {
+                addProperty(
+                    "listen",
+                    "\${ConfigGenerator.LOCAL_SOCKS_HOST}:\${ConfigGenerator.LOCAL_SOCKS_PORT}"
+                )
+            })
+        }
+
+        val configFile = File(vpnService.cacheDir, CONFIG_FILE_NAME)
+        configFile.writeText(json.toString(), Charsets.UTF_8)
+        VpnRuntimeState.appendLog("ZIVPN", "Generated $CONFIG_FILE_NAME in cacheDir")
+        return configFile
+    }
+
+    private fun waitForSocksListener(process: Process, recentOutput: StringBuilder) {
+        repeat(65) {
+            if (!process.isAlive) {
+                val exitCode = try {
+                    process.exitValue()
+                } catch (_: Throwable) {
+                    -1
+                }
+                val errText = synchronized(recentOutput) { recentOutput.toString() }
+                throw IllegalStateException(
+                    "$HYSTERIA_BINARY_NAME exited early (code=$exitCode)\${if (errText.isNotBlank()) ": $errText" else ""}"
+                )
+            }
+            val ready = try {
+                Socket().use { probe ->
+                    vpnService.protect(probe)
+                    probe.connect(
+                        InetSocketAddress(
+                            ConfigGenerator.LOCAL_SOCKS_HOST,
+                            ConfigGenerator.LOCAL_SOCKS_PORT
+                        ),
+                        120
+                    )
+                }
+                true
+            } catch (_: Throwable) {
+                false
+            }
+            if (ready) {
+                VpnRuntimeState.appendLog(
+                    "OK",
+                    "ZiVPN UDP SOCKS5 ready on \${ConfigGenerator.LOCAL_SOCKS_HOST}:\${ConfigGenerator.LOCAL_SOCKS_PORT}"
+                )
+                return
+            }
+            Thread.sleep(120L)
+        }
+        throw IllegalStateException(
+            "Timed out waiting for $HYSTERIA_BINARY_NAME SOCKS5 on \${ConfigGenerator.LOCAL_SOCKS_HOST}:\${ConfigGenerator.LOCAL_SOCKS_PORT}"
+        )
+    }
+
+    fun stop() {
+        running.set(false)
+        val proc = hysteriaProcess
+        hysteriaProcess = null
+        if (proc != null) {
+            try {
+                proc.destroy()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && proc.isAlive) {
+                    proc.destroyForcibly()
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        try {
+            logThread?.interrupt()
+        } catch (_: Throwable) {
+        }
+        logThread = null
+    }
+
+    companion object {
+        const val HYSTERIA_BINARY_NAME = "libhysteria.so"
+        const val CONFIG_FILE_NAME = "zivpn_client.json"
+        const val DEFAULT_PORT = 5667
+        const val DEFAULT_PORT_RANGE = "6000-19999"
+        const val DEFAULT_OBFS = "zivpn"
+        const val DEFAULT_UP_MBPS = 100
+        const val DEFAULT_DOWN_MBPS = 100
+
+        /**
+         * Parses a single port (\`"5667"\`) or range (\`"6000-19999"\`) into \`(primaryPort, normalizedSpec)\`.
+         */
+        fun normalizePortSpec(raw: String?): Pair<Int, String> {
+            val clean = raw?.trim().orEmpty()
+            if (clean.isBlank()) return DEFAULT_PORT to DEFAULT_PORT.toString()
+            if (clean.contains('-')) {
+                val parts = clean.split('-', limit = 2)
+                val start = parts[0].trim().toIntOrNull()
+                val end = parts[1].trim().toIntOrNull()
+                if (start != null && end != null && start in 1..65535 && end in 1..65535 && start <= end) {
+                    return start to "$start-$end"
+                }
+            }
+            val single = clean.toIntOrNull()
+            if (single != null && single in 1..65535) {
+                return single to single.toString()
+            }
+            return DEFAULT_PORT to DEFAULT_PORT.toString()
+        }
+
+        fun isValidPortSpec(raw: String?): Boolean {
+            val clean = raw?.trim().orEmpty()
+            if (clean.isBlank()) return false
+            if (clean.contains('-')) {
+                val parts = clean.split('-', limit = 2)
+                val start = parts[0].trim().toIntOrNull() ?: return false
+                val end = parts[1].trim().toIntOrNull() ?: return false
+                return start in 1..65535 && end in 1..65535 && start <= end
+            }
+            val single = clean.toIntOrNull() ?: return false
+            return single in 1..65535
+        }
+
+        /**
+         * Resolves a hostname or IP literal to a clean IP string (preferring IPv4).
+         */
+        fun resolveServerIp(host: String): String? {
+            val clean = host.trim().trimStart('[').trimEnd(']')
+            if (clean.isBlank()) return null
+            return try {
+                val all = InetAddress.getAllByName(clean)
+                val chosen = all.firstOrNull { it is Inet4Address } ?: all.firstOrNull()
+                chosen?.hostAddress?.substringBefore('%')?.trim()
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        /**
+         * Computes the minimal list of IPv4 CIDR routes covering \`0.0.0.0/0\` minus \`excludeIp/32\`.
+         * Used on Android API 24–32 where \`VpnService.Builder.excludeRoute\` is unavailable.
+         */
+        fun computeIpv4ComplementRoutes(excludeIp: String): List<Pair<String, Int>> {
+            val addr = try {
+                InetAddress.getByName(excludeIp.trim())
+            } catch (_: Throwable) {
+                return listOf("0.0.0.0" to 0)
+            }
+            if (addr !is Inet4Address) return listOf("0.0.0.0" to 0)
+            val bytes = addr.address
+            val target = ((bytes[0].toLong() and 0xFFL) shl 24) or
+                ((bytes[1].toLong() and 0xFFL) shl 16) or
+                ((bytes[2].toLong() and 0xFFL) shl 8) or
+                (bytes[3].toLong() and 0xFFL)
+
+            val routes = ArrayList<Pair<String, Int>>(32)
+            for (prefixLen in 1..32) {
+                val bit = 1L shl (32 - prefixLen)
+                val siblingNet = (target and (-(bit shl 1) and 0xFFFFFFFFL)) xor (target and bit) xor bit
+                val netIp = "\${(siblingNet ushr 24) and 0xFFL}." +
+                    "\${(siblingNet ushr 16) and 0xFFL}." +
+                    "\${(siblingNet ushr 8) and 0xFFL}." +
+                    "\${siblingNet and 0xFFL}"
+                routes.add(netIp to prefixLen)
+            }
+            return routes
+        }
+    }
+}
+`;
+
 export const PAO_VPN_SERVICE_KT = `package com.pao.v2raynet.service
 
 import android.app.Notification
@@ -3283,6 +3592,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.IpPrefix
 import android.net.TrafficStats
 import android.net.VpnService
 import android.os.Build
@@ -3300,6 +3610,7 @@ import com.pao.v2raynet.core.SlowDnsTunnelManager
 import com.pao.v2raynet.core.SshWsTunnelManager
 import com.pao.v2raynet.core.TunnelState
 import com.pao.v2raynet.core.VpnRuntimeState
+import com.pao.v2raynet.core.ZiVpnTunnelManager
 import com.pao.v2raynet.data.ServerNode
 import com.pao.v2raynet.data.VpnProtocol
 import hev.htproxy.TProxyService
@@ -3316,6 +3627,8 @@ import libv2ray.CoreCallbackHandler
 import libv2ray.CoreController
 import libv2ray.Libv2ray
 import java.io.File
+import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 
@@ -3337,6 +3650,7 @@ class PaoVpnService : VpnService() {
     private var coreController: CoreController? = null
     private var sshTunnelManager: SshWsTunnelManager? = null
     private var slowDnsTunnelManager: SlowDnsTunnelManager? = null
+    private var ziVpnTunnelManager: ZiVpnTunnelManager? = null
 
     @Volatile
     private var tproxyStarted = false
@@ -3528,8 +3842,28 @@ class PaoVpnService : VpnService() {
                     throw IllegalStateException("Libv2ray.initCoreEnv failed: \${buildThrowableSummary(t)}", t)
                 }
 
-                // Step 1: Start local SOCKS5 proxy on 127.0.0.1:10808 (Xray-core, SSH WS, or SlowDNS)
+                var excludeVpsIp: String? = null
+                // Step 1: Start local SOCKS5 proxy on 127.0.0.1:10808 (Xray-core, SSH WS, SlowDNS, or ZiVPN UDP)
                 when (node.protocol) {
+                    VpnProtocol.ZIVPN -> {
+                        val portSpec = ZiVpnTunnelManager.normalizePortSpec(
+                            node.portRange?.takeIf { it.isNotBlank() } ?: node.port.toString()
+                        ).second
+                        val obfsDisplay = node.obfs?.takeIf { it.isNotBlank() } ?: ZiVpnTunnelManager.DEFAULT_OBFS
+                        excludeVpsIp = ZiVpnTunnelManager.resolveServerIp(node.host)
+                        VpnRuntimeState.appendLog(
+                            "ZIVPN",
+                            "[1/3] Starting ZiVPN UDP (\${node.host}:$portSpec, obfs=$obfsDisplay, ip=\${excludeVpsIp ?: "unresolved"}) -> 127.0.0.1:10808"
+                        )
+                        val ziMgr = ZiVpnTunnelManager(this@PaoVpnService)
+                        ziVpnTunnelManager = ziMgr
+                        ziMgr.start(node, preResolvedIp = excludeVpsIp)
+                        waitForLocalSocksPort(ConfigGenerator.LOCAL_SOCKS_HOST, ConfigGenerator.LOCAL_SOCKS_PORT)
+                        VpnRuntimeState.appendLog(
+                            "OK",
+                            "ZiVPN UDP SOCKS5 listening on \${ConfigGenerator.LOCAL_SOCKS_HOST}:\${ConfigGenerator.LOCAL_SOCKS_PORT}"
+                        )
+                    }
                     VpnProtocol.SLOWDNS -> {
                         val dnsDisplay = node.dnsResolver?.takeIf { it.isNotBlank() } ?: "1.1.1.1:53"
                         val nsDisplay = node.nameserver?.takeIf { it.isNotBlank() } ?: node.host
@@ -3578,12 +3912,12 @@ class PaoVpnService : VpnService() {
                     }
                 }
 
-                // Step 2: Establish Android VPN TUN interface with self-exclusion loop prevention
+                // Step 2: Establish Android VPN TUN interface with self-exclusion & VPS IP loop prevention
                 VpnRuntimeState.appendLog(
                     "CORE",
-                    "[2/3] Establishing VPN TUN (10.0.0.2/24, DNS 1.1.1.1 / 8.8.8.8)..."
+                    "[2/3] Establishing VPN TUN (10.0.0.2/24, DNS 8.8.8.8 / 1.1.1.1\${excludeVpsIp?.let { ", excl=$it" } ?: ""})..."
                 )
-                val tunPfd = establishVpnTun(node)
+                val tunPfd = establishVpnTun(node, excludeVpsIp)
                     ?: throw IllegalStateException("VpnService.Builder.establish() returned null")
                 vpnInterface = tunPfd
 
@@ -3637,7 +3971,11 @@ class PaoVpnService : VpnService() {
                 startTrafficStatsMonitor(
                     protocol = node.protocol,
                     protocolName = node.protocol.displayName,
-                    useCustomTunnelCounters = (node.protocol == VpnProtocol.SSH || node.protocol == VpnProtocol.SLOWDNS)
+                    useCustomTunnelCounters = (
+                        node.protocol == VpnProtocol.SSH ||
+                            node.protocol == VpnProtocol.SLOWDNS ||
+                            node.protocol == VpnProtocol.ZIVPN
+                        )
                 )
             } catch (ce: CancellationException) {
                 throw ce
@@ -3832,21 +4170,54 @@ class PaoVpnService : VpnService() {
         throw IllegalStateException("Local SOCKS5 $host:$port did not start listening")
     }
 
-    private fun establishVpnTun(node: ServerNode): ParcelFileDescriptor? {
+    private fun establishVpnTun(
+        node: ServerNode,
+        excludeServerIp: String? = null
+    ): ParcelFileDescriptor? {
         val builder = Builder()
             .setSession("PAO V2Ray NET")
             .setMtu(1500)
             .addAddress("10.0.0.2", 24)
-            .addRoute("0.0.0.0", 0)
-            .addDnsServer("1.1.1.1")
             .addDnsServer("8.8.8.8")
+            .addDnsServer("1.1.1.1")
+
+        val cleanExclude = excludeServerIp?.trim()?.takeIf { it.isNotBlank() }
+        if (cleanExclude != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                builder.addRoute("0.0.0.0", 0)
+                try {
+                    val addr = InetAddress.getByName(cleanExclude)
+                    val prefixLen = if (addr is Inet4Address) 32 else 128
+                    builder.excludeRoute(IpPrefix(addr, prefixLen))
+                    VpnRuntimeState.appendLog(
+                        "ZIVPN",
+                        "Excluded VPS IP $cleanExclude/$prefixLen from VPN TUN route (excludeRoute)"
+                    )
+                } catch (t: Throwable) {
+                    VpnRuntimeState.appendLog(
+                        "WARN",
+                        "excludeRoute($cleanExclude) warning: \${buildThrowableSummary(t)}"
+                    )
+                }
+            } else {
+                val complementRoutes = ZiVpnTunnelManager.computeIpv4ComplementRoutes(cleanExclude)
+                complementRoutes.forEach { (netIp, prefixLen) ->
+                    builder.addRoute(netIp, prefixLen)
+                }
+                VpnRuntimeState.appendLog(
+                    "ZIVPN",
+                    "Excluded VPS IP $cleanExclude/32 from VPN TUN via \${complementRoutes.size} CIDR route(s)"
+                )
+            }
+        } else {
+            builder.addRoute("0.0.0.0", 0)
+        }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             builder.setMetered(false)
         }
 
-        // Exclude this app's UID from the VPN TUN so Xray-core outbound sockets
-        // never loop back into tun0.
+        // Exclude this app's UID from the VPN TUN so outbound sockets never loop back into tun0.
         try {
             builder.addDisallowedApplication(packageName)
             VpnRuntimeState.appendLog(
@@ -3887,6 +4258,7 @@ class PaoVpnService : VpnService() {
                     val dropped = when (protocol) {
                         VpnProtocol.SSH -> sshTunnelManager?.isAlive() == false
                         VpnProtocol.SLOWDNS -> slowDnsTunnelManager?.isAlive() == false
+                        VpnProtocol.ZIVPN -> ziVpnTunnelManager?.isAlive() == false
                         else -> false
                     }
                     if (dropped && !userRequestedStop) {
@@ -4009,6 +4381,13 @@ class PaoVpnService : VpnService() {
             tproxyStarted = false
         }
         closeDetachedTunFd()
+
+        try {
+            ziVpnTunnelManager?.stop()
+        } catch (t: Throwable) {
+            VpnRuntimeState.appendLog("WARN", "ZiVPN tunnel stop warning: \${buildThrowableSummary(t)}")
+        }
+        ziVpnTunnelManager = null
 
         try {
             slowDnsTunnelManager?.stop()
@@ -4169,6 +4548,7 @@ import com.google.gson.reflect.TypeToken
 import com.pao.v2raynet.core.DeviceIdManager
 import com.pao.v2raynet.core.SecurityGuard
 import com.pao.v2raynet.core.SlowDnsTunnelManager
+import com.pao.v2raynet.core.ZiVpnTunnelManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -4198,7 +4578,8 @@ enum class VpnProtocol(
     VMESS("vmess", "VMess", "VMESS", "VMess"),
     SHADOWSOCKS("shadowsocks", "Shadowsocks", "SS", "Shadowsocks (SS)"),
     SSH("ssh", "SSH WS", "SSH", "SSH WS"),
-    SLOWDNS("slowdns", "SlowDNS", "SLOWDNS", "SlowDNS");
+    SLOWDNS("slowdns", "SlowDNS", "SLOWDNS", "SlowDNS"),
+    ZIVPN("zivpn", "ZiVPN UDP", "ZIVPN", "ZiVPN UDP");
 
     companion object {
         fun fromJsonKey(key: String?): VpnProtocol? {
@@ -4209,6 +4590,7 @@ enum class VpnProtocol(
                 "ss", "shadowsocks" -> SHADOWSOCKS
                 "ssh", "ssh-ws", "sshws", "ssh_ws", "ssh-ssl", "ssh-payload" -> SSH
                 "slowdns", "dnstt", "dns", "slow_dns", "slow-dns" -> SLOWDNS
+                "zivpn", "zivpn-udp", "zivpn_udp", "zivpn udp", "udp-zivpn", "udp_zivpn", "hysteria", "hysteria1", "hy" -> ZIVPN
                 else -> null
             }
         }
@@ -4238,6 +4620,10 @@ data class RemoteServerItem(
     val dnsMode: String? = null,
     @SerializedName(value = "nameserver", alternate = ["ns", "nsDomain", "domain"])
     val nameserver: String? = null,
+    @SerializedName(value = "obfs", alternate = ["obfsPassword", "obfuscation"])
+    val obfs: String? = null,
+    @SerializedName(value = "portRange", alternate = ["ports", "port_range"])
+    val portRange: String? = null,
     val sni: String? = null,
     val wsHost: String? = null,
     val path: String? = null,
@@ -4286,6 +4672,8 @@ data class ServerNode(
     val dnsResolver: String? = null,
     val dnsMode: String? = null,
     val nameserver: String? = null,
+    val obfs: String? = null,
+    val portRange: String? = null,
     val sni: String? = null,
     val wsHost: String? = null,
     val path: String? = null,
@@ -4778,6 +5166,8 @@ class ServerRepository(context: Context) {
                     dnsResolver = node.dnsResolver?.takeIf { it.isNotBlank() },
                     dnsMode = node.dnsMode?.takeIf { it.isNotBlank() },
                     nameserver = node.nameserver?.takeIf { it.isNotBlank() },
+                    obfs = node.obfs?.takeIf { it.isNotBlank() },
+                    portRange = node.portRange?.takeIf { it.isNotBlank() },
                     sni = node.sni?.takeIf { it.isNotBlank() },
                     wsHost = node.wsHost?.takeIf { it.isNotBlank() },
                     path = node.path?.takeIf { it.isNotBlank() },
@@ -4793,10 +5183,10 @@ class ServerRepository(context: Context) {
                     encryption = node.encryption?.takeIf { it.isNotBlank() },
                     cipher = node.cipher?.takeIf { it.isNotBlank() },
                     allowInsecure = node.allowInsecure,
-                    info = if (node.protocol == VpnProtocol.SLOWDNS) {
-                        "SlowDNS • Protected Config"
-                    } else {
-                        "V2Ray • Protected"
+                    info = when (node.protocol) {
+                        VpnProtocol.SLOWDNS -> "SlowDNS • Protected Config"
+                        VpnProtocol.ZIVPN -> "ZiVPN UDP • Protected Config"
+                        else -> "V2Ray • Protected"
                     },
                     pingMs = node.pingMs,
                     isProtected = node.isProtected
@@ -5018,6 +5408,36 @@ class ServerRepository(context: Context) {
                 )
             }
 
+            if (proto == VpnProtocol.ZIVPN) {
+                val cleanHost = host.trim()
+                if (cleanHost.isBlank()) return null
+                val rawPortSpec = portRange?.trim()?.takeIf { it.isNotBlank() }
+                    ?: if (port in 1..65535) port.toString() else ZiVpnTunnelManager.DEFAULT_PORT.toString()
+                val (primaryPort, normalizedSpec) = ZiVpnTunnelManager.normalizePortSpec(rawPortSpec)
+                val cleanObfs = obfs?.trim()?.takeIf { it.isNotBlank() } ?: ZiVpnTunnelManager.DEFAULT_OBFS
+                val code = detectCountryCode(name, cleanHost, countryCode)
+                val defaultSub = "ZiVPN UDP • :$normalizedSpec • obfs=$cleanObfs"
+
+                return ServerNode(
+                    id = id?.takeIf { it.isNotBlank() } ?: fallbackId,
+                    name = name.ifBlank { "ZiVPN $cleanHost" },
+                    countryCode = code,
+                    countryName = countryName?.takeIf { it.isNotBlank() } ?: code.ifBlank { "UN" }.uppercase(),
+                    protocol = VpnProtocol.ZIVPN,
+                    host = cleanHost,
+                    port = primaryPort,
+                    portRange = if (normalizedSpec.contains('-')) normalizedSpec else null,
+                    password = password,
+                    obfs = cleanObfs,
+                    subtitle = info.ifBlank { defaultSub },
+                    pingMs = pingMs,
+                    isProtected = isProtected,
+                    isCustom = isCustom,
+                    expiresAt = expiresAt?.trim()?.takeIf { it.isNotBlank() },
+                    lockedDeviceId = lockedDeviceId?.trim()?.uppercase(Locale.US)?.takeIf { it.isNotBlank() }
+                )
+            }
+
             if (host.isBlank() || port !in 1..65535) return null
 
             val code = detectCountryCode(name, host, countryCode)
@@ -5230,6 +5650,17 @@ class ServerRepository(context: Context) {
                     node.password?.takeIf { it.isNotEmpty() }?.let { params.add("pass=\${urlEncodeComponent(it)}") }
                     "slowdns://\${urlEncodeComponent(ns)}?\${params.joinToString("&")}#\${urlEncodeComponent(node.name)}"
                 }
+                VpnProtocol.ZIVPN -> {
+                    val pass = urlEncodeComponent(node.password.orEmpty())
+                    val portSpec = node.portRange?.takeIf { it.isNotBlank() } ?: node.port.toString()
+                    val obfs = node.obfs?.takeIf { it.isNotBlank() } ?: ZiVpnTunnelManager.DEFAULT_OBFS
+                    val params = mutableListOf<String>()
+                    params.add("obfs=\${urlEncodeComponent(obfs)}")
+                    if (portSpec.contains('-')) {
+                        params.add("ports=\${urlEncodeComponent(portSpec)}")
+                    }
+                    "zivpn://$pass@\${node.host}:\${node.port}?\${params.joinToString("&")}#\${urlEncodeComponent(node.name)}"
+                }
             }
         }
 
@@ -5269,6 +5700,8 @@ class ServerRepository(context: Context) {
                 dnsResolver = node.dnsResolver?.takeIf { it.isNotBlank() },
                 dnsMode = node.dnsMode?.takeIf { it.isNotBlank() },
                 nameserver = node.nameserver?.takeIf { it.isNotBlank() },
+                obfs = node.obfs?.takeIf { it.isNotBlank() },
+                portRange = node.portRange?.takeIf { it.isNotBlank() },
                 sni = node.sni?.takeIf { it.isNotBlank() },
                 wsHost = node.wsHost?.takeIf { it.isNotBlank() },
                 path = node.path?.takeIf { it.isNotBlank() },
@@ -5621,7 +6054,7 @@ class ServerRepository(context: Context) {
             }
 
             return Result.failure(
-                lastError ?: IllegalArgumentException("No valid vless://, vmess://, ss://, ssh://, slowdns://, paolock://, or PAOVIP1: config found")
+                lastError ?: IllegalArgumentException("No valid vless://, vmess://, ss://, ssh://, slowdns://, zivpn://, paolock://, or PAOVIP1: config found")
             )
         }
 
@@ -5640,9 +6073,12 @@ class ServerRepository(context: Context) {
                     raw.startsWith("ssh://", ignoreCase = true) -> parseSshUri(raw)
                     raw.startsWith("slowdns://", ignoreCase = true) ||
                         raw.startsWith("dnstt://", ignoreCase = true) -> parseSlowDnsUri(raw)
+                    raw.startsWith("zivpn://", ignoreCase = true) ||
+                        raw.startsWith("hysteria://", ignoreCase = true) ||
+                        raw.startsWith("udp://", ignoreCase = true) -> parseZiVpnUri(raw)
                     else -> Result.failure(
                         IllegalArgumentException(
-                            "Unsupported scheme. Use vless://, vmess://, ss://, ssh://, slowdns://, or paolock://"
+                            "Unsupported scheme. Use vless://, vmess://, ss://, ssh://, slowdns://, zivpn://, or paolock://"
                         )
                     )
                 }
@@ -6118,6 +6554,51 @@ class ServerRepository(context: Context) {
             )
         }
 
+        private fun parseZiVpnUri(raw: String): Result<ServerNode> {
+            val parts = splitUriParts(raw, ZiVpnTunnelManager.DEFAULT_PORT)
+            val params = parts.params
+            val cleanHost = parts.host.trim()
+            if (cleanHost.isBlank()) {
+                throw IllegalArgumentException("Missing server host/IP in zivpn:// URI")
+            }
+            val rawPortSpec = params["ports"]?.trim()?.takeIf { it.isNotBlank() }
+                ?: params["portRange"]?.trim()?.takeIf { it.isNotBlank() }
+                ?: params["port"]?.trim()?.takeIf { it.isNotBlank() }
+                ?: parts.port?.toString()
+                ?: ZiVpnTunnelManager.DEFAULT_PORT.toString()
+            val (primaryPort, normalizedSpec) = ZiVpnTunnelManager.normalizePortSpec(rawPortSpec)
+            val password = params["auth_str"]?.takeIf { it.isNotBlank() }
+                ?: params["auth"]?.takeIf { it.isNotBlank() }
+                ?: params["pass"]?.takeIf { it.isNotBlank() }
+                ?: params["password"]?.takeIf { it.isNotBlank() }
+                ?: parts.userInfo.trim().takeIf { it.isNotBlank() }
+                ?: throw IllegalArgumentException("Missing password (auth_str) in zivpn:// URI")
+            val obfs = params["obfs"]?.trim()?.takeIf { it.isNotBlank() }
+                ?: params["obfsParam"]?.trim()?.takeIf { it.isNotBlank() }
+                ?: ZiVpnTunnelManager.DEFAULT_OBFS
+            val remark = parts.fragment ?: "ZiVPN $cleanHost"
+            val country = inferCountryCode(remark, cleanHost)
+
+            return Result.success(
+                ServerNode(
+                    id = "custom-\${System.currentTimeMillis()}",
+                    name = remark,
+                    countryCode = country,
+                    countryName = country.uppercase(),
+                    protocol = VpnProtocol.ZIVPN,
+                    host = cleanHost,
+                    port = primaryPort,
+                    portRange = if (normalizedSpec.contains('-')) normalizedSpec else null,
+                    password = password,
+                    obfs = obfs,
+                    subtitle = "ZiVPN UDP • :$normalizedSpec • obfs=$obfs",
+                    pingMs = 0,
+                    isProtected = false,
+                    isCustom = true
+                )
+            )
+        }
+
         private fun parseQueryParams(rawQuery: String?): Map<String, String> {
             if (rawQuery.isNullOrBlank()) return emptyMap()
             return rawQuery.split("&")
@@ -6480,6 +6961,7 @@ import com.pao.v2raynet.core.SecurityGuard
 import com.pao.v2raynet.core.SlowDnsTunnelManager
 import com.pao.v2raynet.core.TunnelState
 import com.pao.v2raynet.core.VpnRuntimeState
+import com.pao.v2raynet.core.ZiVpnTunnelManager
 import com.pao.v2raynet.data.ServerNode
 import com.pao.v2raynet.data.ServerRepository
 import com.pao.v2raynet.data.VipImportResult
@@ -7678,7 +8160,7 @@ fun TopHeaderBar(
                 }
                 Spacer(modifier = Modifier.height(1.dp))
                 Text(
-                    text = "Xray • SSH • SlowDNS",
+                    text = "Xray • SSH • SlowDNS • ZiVPN",
                     color = TextSecondary,
                     fontSize = 11.sp,
                     maxLines = 1,
@@ -7823,10 +8305,10 @@ private fun CountryFlagBadge(
 }
 
 private fun maskedNodeSubtitle(server: ServerNode): String {
-    return if (server.protocol == VpnProtocol.SLOWDNS) {
-        "SlowDNS • Protected Config"
-    } else {
-        "V2Ray • Protected"
+    return when (server.protocol) {
+        VpnProtocol.SLOWDNS -> "SlowDNS • Protected Config"
+        VpnProtocol.ZIVPN -> "ZiVPN UDP • Protected Config"
+        else -> "V2Ray • Protected"
     }
 }
 
@@ -8913,7 +9395,11 @@ fun AddImportServerBottomSheet(
         mutableStateOf(editingNode?.username ?: "")
     }
     var sshPassword by remember(editingNode) {
-        val initialPass = if (editingNode?.protocol == VpnProtocol.SSH || editingNode?.protocol == VpnProtocol.SLOWDNS) {
+        val initialPass = if (
+            editingNode?.protocol == VpnProtocol.SSH ||
+            editingNode?.protocol == VpnProtocol.SLOWDNS ||
+            editingNode?.protocol == VpnProtocol.ZIVPN
+        ) {
             editingNode.password.orEmpty()
         } else {
             ""
@@ -8955,6 +9441,22 @@ fun AddImportServerBottomSheet(
     }
     var detectedSimDnsList by remember {
         mutableStateOf<List<String>>(emptyList())
+    }
+
+    // ZiVPN UDP (Hysteria) state
+    var zivpnPortSpec by remember(editingNode) {
+        mutableStateOf(
+            if (editingNode?.protocol == VpnProtocol.ZIVPN) {
+                editingNode.portRange?.takeIf { it.isNotBlank() } ?: editingNode.port.toString()
+            } else {
+                ZiVpnTunnelManager.DEFAULT_PORT.toString()
+            }
+        )
+    }
+    var zivpnObfs by remember(editingNode) {
+        mutableStateOf(
+            editingNode?.obfs?.takeIf { it.isNotBlank() } ?: ZiVpnTunnelManager.DEFAULT_OBFS
+        )
     }
 
     val openConfigFileLauncher = rememberLauncherForActivityResult(
@@ -9038,7 +9540,7 @@ fun AddImportServerBottomSheet(
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "VLESS • VMess • Shadowsocks • SSH WS • SlowDNS • .pao/.vip",
+                        text = "VLESS • VMess • Shadowsocks • SSH WS • SlowDNS • ZiVPN UDP • .pao/.vip",
                         color = TextSecondary,
                         fontSize = 11.sp
                     )
@@ -9125,7 +9627,7 @@ fun AddImportServerBottomSheet(
                             },
                             placeholder = {
                                 Text(
-                                    "vless://uuid@host:80?type=ws&security=none&host=cdn.host#VLESS-80\\nssh://user:pass@host:80?proxy=cdn.host:80#SSH-WS\\nslowdns://ns.example.com?dns=1.1.1.1:53&mode=udp&pubkey=KEY#SlowDNS",
+                                    "vless://uuid@host:80?type=ws&security=none&host=cdn.host#VLESS-80\\nssh://user:pass@host:80?proxy=cdn.host:80#SSH-WS\\nslowdns://ns.example.com?dns=1.1.1.1:53&mode=udp&pubkey=KEY#SlowDNS\\nzivpn://pass@vps.ip:5667?obfs=zivpn#ZiVPN-UDP",
                                     color = TextMuted,
                                     fontSize = 11.sp
                                 )
@@ -9310,7 +9812,7 @@ fun AddImportServerBottomSheet(
                             modifier = Modifier.fillMaxWidth()
                         )
 
-                        if (selectedProtocol != VpnProtocol.SLOWDNS) {
+                        if (selectedProtocol != VpnProtocol.SLOWDNS && selectedProtocol != VpnProtocol.ZIVPN) {
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 OutlinedTextField(
                                     value = serverHost,
@@ -9371,6 +9873,98 @@ fun AddImportServerBottomSheet(
                                     }
                                 }
                             }
+                        }
+
+                        if (selectedProtocol == VpnProtocol.ZIVPN) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedTextField(
+                                    value = serverHost,
+                                    onValueChange = { serverHost = it },
+                                    label = { Text("Server IP / Host", color = TextSecondary, fontSize = 11.sp) },
+                                    placeholder = { Text("vps.example.com or 1.2.3.4", color = TextMuted, fontSize = 11.sp) },
+                                    colors = fieldColors,
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1.5f)
+                                )
+                                OutlinedTextField(
+                                    value = zivpnPortSpec,
+                                    onValueChange = { zivpnPortSpec = it.filter { ch -> ch.isDigit() || ch == '-' }.take(11) },
+                                    label = { Text("Port / Range", color = TextSecondary, fontSize = 11.sp) },
+                                    placeholder = { Text("5667 or 6000-19999", color = TextMuted, fontSize = 10.sp) },
+                                    colors = fieldColors,
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    text = "Quick ZiVPN Port",
+                                    color = TextSecondary,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    listOf("5667", "6000-19999", "36712").forEach { qp ->
+                                        FilterChipButton(
+                                            label = qp,
+                                            selected = zivpnPortSpec == qp,
+                                            onClick = { zivpnPortSpec = qp }
+                                        )
+                                    }
+                                }
+                            }
+
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedTextField(
+                                    value = sshPassword,
+                                    onValueChange = { sshPassword = it },
+                                    label = { Text("Password (auth_str)", color = TextSecondary, fontSize = 11.sp) },
+                                    placeholder = { Text("ZiVPN password", color = TextMuted, fontSize = 11.sp) },
+                                    visualTransformation = if (showSshPassword) {
+                                        VisualTransformation.None
+                                    } else {
+                                        PasswordVisualTransformation()
+                                    },
+                                    trailingIcon = {
+                                        IconButton(onClick = { showSshPassword = !showSshPassword }) {
+                                            Icon(
+                                                imageVector = if (showSshPassword) {
+                                                    Icons.Rounded.VisibilityOff
+                                                } else {
+                                                    Icons.Rounded.Visibility
+                                                },
+                                                contentDescription = "Toggle ZiVPN Password Visibility",
+                                                tint = TextSecondary,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    },
+                                    colors = fieldColors,
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1.3f)
+                                )
+                                OutlinedTextField(
+                                    value = zivpnObfs,
+                                    onValueChange = { zivpnObfs = it },
+                                    label = { Text("Obfs", color = TextSecondary, fontSize = 11.sp) },
+                                    placeholder = { Text("zivpn", color = TextMuted, fontSize = 11.sp) },
+                                    colors = fieldColors,
+                                    singleLine = true,
+                                    modifier = Modifier.weight(0.9f)
+                                )
+                            }
+
+                            Text(
+                                text = "Runs libhysteria.so with zivpn_client.json (SOCKS5 127.0.0.1:10808, up/down 100 Mbps, DNS 8.8.8.8 / 1.1.1.1, VPS IP excluded from TUN).",
+                                color = TextMuted,
+                                fontSize = 10.sp
+                            )
                         }
 
                         if (selectedProtocol == VpnProtocol.SLOWDNS) {
@@ -9546,6 +10140,8 @@ fun AddImportServerBottomSheet(
                                     modifier = Modifier.weight(1.2f)
                                 )
                             }
+                        } else if (selectedProtocol == VpnProtocol.ZIVPN) {
+                            // Dedicated ZiVPN UDP inputs are rendered above
                         } else if (selectedProtocol == VpnProtocol.SSH) {
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 OutlinedTextField(
@@ -9891,6 +10487,45 @@ fun AddImportServerBottomSheet(
 
                         Button(
                             onClick = {
+                                if (selectedProtocol == VpnProtocol.ZIVPN) {
+                                    val cleanHost = serverHost.trim()
+                                    val cleanPass = sshPassword.trim()
+                                    val cleanObfs = zivpnObfs.trim().ifBlank { ZiVpnTunnelManager.DEFAULT_OBFS }
+                                    val rawPortSpec = zivpnPortSpec.trim().ifBlank { ZiVpnTunnelManager.DEFAULT_PORT.toString() }
+                                    if (cleanHost.isBlank()) {
+                                        formError = "Please enter Server IP / Host"
+                                        return@Button
+                                    }
+                                    if (!ZiVpnTunnelManager.isValidPortSpec(rawPortSpec)) {
+                                        formError = "Port must be 1-65535 or a range like 6000-19999"
+                                        return@Button
+                                    }
+                                    if (cleanPass.isBlank()) {
+                                        formError = "Please enter ZiVPN Password (auth_str)"
+                                        return@Button
+                                    }
+                                    val (primaryPort, normalizedSpec) = ZiVpnTunnelManager.normalizePortSpec(rawPortSpec)
+                                    val resolvedName = serverName.trim().ifBlank { "ZiVPN $cleanHost" }
+                                    val resolvedCode = ServerRepository.detectCountryCode(resolvedName, cleanHost, editingNode?.countryCode)
+                                    val node = ServerNode(
+                                        id = editingNode?.id ?: "custom-\${System.currentTimeMillis()}",
+                                        name = resolvedName,
+                                        countryCode = resolvedCode,
+                                        countryName = resolvedCode.ifBlank { "UN" }.uppercase(),
+                                        protocol = VpnProtocol.ZIVPN,
+                                        host = cleanHost,
+                                        port = primaryPort,
+                                        portRange = if (normalizedSpec.contains('-')) normalizedSpec else null,
+                                        password = cleanPass,
+                                        obfs = cleanObfs,
+                                        subtitle = "ZiVPN UDP • :$normalizedSpec • obfs=$cleanObfs",
+                                        pingMs = editingNode?.pingMs ?: 0,
+                                        isProtected = editingNode?.isProtected ?: false,
+                                        isCustom = true
+                                    )
+                                    onSaveServers(listOf(node))
+                                    return@Button
+                                }
                                 if (selectedProtocol == VpnProtocol.SLOWDNS) {
                                     val cleanResolver = slowDnsResolver.trim()
                                     val cleanNs = slowDnsNameserver.trim()
@@ -11025,7 +11660,7 @@ fun DeveloperLogsDialog(
                             val color = when (entry.level) {
                                 "OK" -> NeonGreen
                                 "WARN" -> DisconnectedRed
-                                "CORE", "SLOWDNS" -> CyanBadge
+                                "CORE", "SLOWDNS", "ZIVPN" -> CyanBadge
                                 else -> TextSecondary
                             }
                             Text(
@@ -11685,6 +12320,38 @@ jobs:
           build_dnstt "x86_64" "amd64" "" "$NDK_BIN/x86_64-linux-android24-clang"
           build_dnstt "x86" "386" "" "$NDK_BIN/i686-linux-android24-clang"
 
+      - name: Fetch libhysteria.so (ZiVPN UDP Client)
+        run: |
+          mkdir -p app/src/main/jniLibs/arm64-v8a app/src/main/jniLibs/armeabi-v7a
+
+          download_hysteria() {
+            local DEST="$1"
+            shift
+            for URL in "$@"; do
+              echo "Trying $URL ..."
+              if curl -fsSL -o "$DEST" "$URL" && [ -s "$DEST" ]; then
+                chmod +x "$DEST"
+                echo "Downloaded $DEST from $URL"
+                ls -lh "$DEST"
+                file "$DEST" || true
+                return 0
+              fi
+            done
+            rm -f "$DEST"
+            echo "ERROR: Failed to download $DEST from all candidate URLs"
+            return 1
+          }
+
+          download_hysteria "app/src/main/jniLibs/arm64-v8a/libhysteria.so" \\
+            "https://github.com/apernet/hysteria/releases/download/v1.3.5/hysteria-android-arm64" \\
+            "https://github.com/HyNetworks/hysteria/releases/download/v1.3.5/hysteria-android-arm64"
+
+          download_hysteria "app/src/main/jniLibs/armeabi-v7a/libhysteria.so" \\
+            "https://github.com/apernet/hysteria/releases/download/v1.3.5/hysteria-android-arm" \\
+            "https://github.com/apernet/hysteria/releases/download/v1.3.5/hysteria-android-armv7" \\
+            "https://github.com/HyNetworks/hysteria/releases/download/v1.3.5/hysteria-android-arm" \\
+            "https://github.com/HyNetworks/hysteria/releases/download/v1.3.5/hysteria-android-armv7"
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
@@ -11931,6 +12598,15 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     summary:
       'DNSTT SlowDNS engine launching libdnstt.so with custom UDP/DoH/DoT DNS resolvers, ConnectivityManager SIM DNS auto-detect, and JSch/direct SOCKS5 :10808 bridge.',
     content: SLOW_DNS_TUNNEL_MANAGER_KT,
+  },
+  {
+    path: 'app/src/main/java/com/pao/v2raynet/core/ZiVpnTunnelManager.kt',
+    name: 'ZiVpnTunnelManager.kt',
+    group: 'VPN Engine Core',
+    language: 'kotlin',
+    summary:
+      'ZiVPN UDP (Hysteria) tunnel manager writing cacheDir/zivpn_client.json, launching libhysteria.so, logging to Developer Logs, and excluding VPS IP from TUN.',
+    content: ZIVPN_TUNNEL_MANAGER_KT,
   },
   {
     path: 'app/src/main/java/com/pao/v2raynet/core/DeviceIdManager.kt',

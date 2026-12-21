@@ -1,6 +1,6 @@
-export type VpnProtocol = 'VLESS' | 'VMess' | 'Shadowsocks' | 'SSH WS' | 'SlowDNS';
+export type VpnProtocol = 'VLESS' | 'VMess' | 'Shadowsocks' | 'SSH WS' | 'SlowDNS' | 'ZiVPN UDP';
 
-export type JsonProtocolKey = 'vless' | 'vmess' | 'shadowsocks' | 'ssh' | 'slowdns';
+export type JsonProtocolKey = 'vless' | 'vmess' | 'shadowsocks' | 'ssh' | 'slowdns' | 'zivpn';
 
 export type ConnectionState = 'DISCONNECTED' | 'CONNECTING' | 'CONNECTED';
 
@@ -25,6 +25,8 @@ export interface ServerNode {
   dnsResolver?: string;
   dnsMode?: string;
   nameserver?: string;
+  obfs?: string;
+  portRange?: string;
   sni?: string;
   wsHost?: string;
   path?: string;
@@ -79,6 +81,12 @@ export interface RemoteServerConfigPayload {
     ns?: string;
     nsDomain?: string;
     domain?: string;
+    obfs?: string;
+    obfsPassword?: string;
+    obfuscation?: string;
+    portRange?: string;
+    ports?: string;
+    port_range?: string;
     sni?: string;
     wsHost?: string;
     path?: string;
@@ -107,7 +115,7 @@ export interface RemoteServerConfigPayload {
 export interface LogEntry {
   id: string;
   timestamp: string;
-  level: 'INFO' | 'CORE' | 'SLOWDNS' | 'WARN' | 'OK';
+  level: 'INFO' | 'CORE' | 'SLOWDNS' | 'ZIVPN' | 'WARN' | 'OK';
   message: string;
 }
 
@@ -127,6 +135,7 @@ export const PROTOCOL_FILTERS: Array<{ value: 'All' | VpnProtocol; label: string
   { value: 'Shadowsocks', label: 'Shadowsocks (SS)' },
   { value: 'SSH WS', label: 'SSH WS' },
   { value: 'SlowDNS', label: 'SlowDNS' },
+  { value: 'ZiVPN UDP', label: 'ZiVPN UDP' },
 ];
 
 export const PROTOCOL_META: Record<
@@ -149,6 +158,11 @@ export const PROTOCOL_META: Record<
     protocol: 'SlowDNS',
     badgeLabel: 'SLOWDNS',
     filterLabel: 'SlowDNS',
+  },
+  zivpn: {
+    protocol: 'ZiVPN UDP',
+    badgeLabel: 'ZIVPN',
+    filterLabel: 'ZiVPN UDP',
   },
 };
 
@@ -194,7 +208,58 @@ function normalizeProtocolKey(rawProto?: string): JsonProtocolKey | null {
   ) {
     return 'slowdns';
   }
+  if (
+    lower === 'zivpn' ||
+    lower === 'zivpn-udp' ||
+    lower === 'zivpn_udp' ||
+    lower === 'zivpn udp' ||
+    lower === 'udp-zivpn' ||
+    lower === 'udp_zivpn' ||
+    lower === 'hysteria' ||
+    lower === 'hysteria1' ||
+    lower === 'hy'
+  ) {
+    return 'zivpn';
+  }
   return null;
+}
+
+export function normalizeZiVpnPortSpec(raw?: string): { primaryPort: number; spec: string; isRange: boolean } {
+  const clean = (raw || '').trim();
+  if (!clean) return { primaryPort: 5667, spec: '5667', isRange: false };
+  if (clean.includes('-')) {
+    const [a, b] = clean.split('-');
+    const start = Number(a.trim());
+    const end = Number(b.trim());
+    if (
+      Number.isInteger(start) &&
+      Number.isInteger(end) &&
+      start >= 1 &&
+      end <= 65535 &&
+      start <= end
+    ) {
+      return { primaryPort: start, spec: `${start}-${end}`, isRange: true };
+    }
+  }
+  const single = Number(clean);
+  if (Number.isInteger(single) && single >= 1 && single <= 65535) {
+    return { primaryPort: single, spec: String(single), isRange: false };
+  }
+  return { primaryPort: 5667, spec: '5667', isRange: false };
+}
+
+export function isValidZiVpnPortSpec(raw?: string): boolean {
+  const clean = (raw || '').trim();
+  if (!clean) return false;
+  if (clean.includes('-')) {
+    const parts = clean.split('-');
+    if (parts.length !== 2) return false;
+    const start = Number(parts[0].trim());
+    const end = Number(parts[1].trim());
+    return Number.isInteger(start) && Number.isInteger(end) && start >= 1 && end <= 65535 && start <= end;
+  }
+  const single = Number(clean);
+  return Number.isInteger(single) && single >= 1 && single <= 65535;
 }
 
 export function normalizeSlowDnsMode(rawMode?: string, rawResolver = ''): 'udp' | 'doh' | 'dot' {
@@ -247,7 +312,8 @@ export function isSupportedProtocol(value?: string): value is VpnProtocol {
     value === 'VMess' ||
     value === 'Shadowsocks' ||
     value === 'SSH WS' ||
-    value === 'SlowDNS'
+    value === 'SlowDNS' ||
+    value === 'ZiVPN UDP'
   );
 }
 
@@ -401,6 +467,40 @@ export function mapRemotePayloadToServers(
           dnsMode: mode,
           nameserver: ns,
           publicKey: pubKey,
+          info: subtitleText,
+          isProtected: item.isProtected ?? false,
+          isCustom,
+          expiresAt: item.expiresAt?.trim() || undefined,
+          lockedDeviceId: item.lockedDeviceId?.trim().toUpperCase() || undefined,
+        },
+      ];
+    }
+
+    if (key === 'zivpn') {
+      const host = (item.host || '').trim();
+      if (!host) return [];
+      const rawSpec = (item.portRange || item.ports || item.port_range || (item.port ? String(item.port) : '5667')).trim();
+      const { primaryPort, spec, isRange } = normalizeZiVpnPortSpec(rawSpec);
+      const obfs = (item.obfs || item.obfsPassword || item.obfuscation || 'zivpn').trim() || 'zivpn';
+      const resolvedName = item.name || `ZiVPN ${host}`;
+      const code = detectCountryCode(resolvedName, host, item.countryCode);
+      const subtitleText = item.info || `ZiVPN UDP • :${spec} • obfs=${obfs}`;
+      return [
+        {
+          id: item.id || `${isCustom ? 'custom' : key}-${code || 'un'}-${Date.now()}-${idx}`,
+          name: resolvedName,
+          countryCode: code,
+          countryName: item.countryName || (code || 'UN').toUpperCase(),
+          protocol: meta.protocol,
+          protocolKey: key,
+          badgeLabel: meta.badgeLabel,
+          port: primaryPort,
+          portRange: isRange ? spec : undefined,
+          subtitle: subtitleText,
+          pingMs: item.pingMs ?? 0,
+          host,
+          password: item.password,
+          obfs,
           info: subtitleText,
           isProtected: item.isProtected ?? false,
           isCustom,
@@ -746,6 +846,15 @@ export function exportStandardShareUri(node: ServerNode): string {
       if (node.username) p.set('user', node.username);
       if (node.password) p.set('pass', node.password);
       return `slowdns://${enc(ns)}?${p.toString()}#${enc(node.name)}`;
+    }
+    case 'zivpn': {
+      const pass = enc(node.password || '');
+      const portSpec = node.portRange || String(node.port || 5667);
+      const obfs = node.obfs || 'zivpn';
+      const p = new URLSearchParams();
+      p.set('obfs', obfs);
+      if (portSpec.includes('-')) p.set('ports', portSpec);
+      return `zivpn://${pass}@${node.host}:${node.port}?${p.toString()}#${enc(node.name)}`;
     }
   }
 }
@@ -1142,7 +1251,7 @@ export function parseShareUri(
       if (!key) {
         return {
           ok: false,
-          error: 'Unsupported protocol in paolock:// (only VLESS, VMess, Shadowsocks, SSH WS, SlowDNS supported)',
+          error: 'Unsupported protocol in paolock:// (only VLESS, VMess, Shadowsocks, SSH WS, SlowDNS, ZiVPN UDP supported)',
         };
       }
       const meta = PROTOCOL_META[key];
@@ -1555,9 +1664,62 @@ export function parseShareUri(
       };
     }
 
+    if (
+      lower.startsWith('zivpn://') ||
+      lower.startsWith('hysteria://') ||
+      lower.startsWith('udp://')
+    ) {
+      const { userInfo, host, port, params, fragment } = splitUriParts(raw, 5667);
+      const cleanHost = host.trim();
+      if (!cleanHost) return { ok: false, error: 'Missing server host/IP in zivpn:// URI' };
+      const rawSpec = (
+        params.get('ports') ||
+        params.get('portRange') ||
+        params.get('port') ||
+        String(port || 5667)
+      ).trim();
+      const { primaryPort, spec, isRange } = normalizeZiVpnPortSpec(rawSpec);
+      const password = (
+        params.get('auth_str') ||
+        params.get('auth') ||
+        params.get('pass') ||
+        params.get('password') ||
+        userInfo ||
+        ''
+      ).trim();
+      if (!password) {
+        return { ok: false, error: 'Missing password (auth_str) in zivpn:// URI' };
+      }
+      const obfs = (params.get('obfs') || params.get('obfsParam') || 'zivpn').trim() || 'zivpn';
+      const remark = fragment || `ZiVPN ${cleanHost}`;
+      const country = inferCountryCode(remark, cleanHost);
+      return {
+        ok: true,
+        node: {
+          id: `custom-${Date.now()}`,
+          name: remark,
+          countryCode: country,
+          countryName: country.toUpperCase(),
+          protocol: 'ZiVPN UDP',
+          protocolKey: 'zivpn',
+          badgeLabel: 'ZIVPN',
+          port: primaryPort,
+          portRange: isRange ? spec : undefined,
+          host: cleanHost,
+          password,
+          obfs,
+          subtitle: `ZiVPN UDP • :${spec} • obfs=${obfs}`,
+          info: `ZiVPN UDP • :${spec} • obfs=${obfs}`,
+          pingMs: 0,
+          isProtected: false,
+          isCustom: true,
+        },
+      };
+    }
+
     return {
       ok: false,
-      error: 'Unsupported scheme. Use vless://, vmess://, ss://, ssh://, slowdns://, or paolock://',
+      error: 'Unsupported scheme. Use vless://, vmess://, ss://, ssh://, slowdns://, zivpn://, or paolock://',
     };
   } catch {
     return { ok: false, error: 'Could not parse URI configuration' };
@@ -1703,10 +1865,14 @@ export function exportGitHubUpdateJson(
       if (node.encryption) item.encryption = node.encryption;
       if (node.cipher) item.cipher = node.cipher;
       if (node.allowInsecure) item.allowInsecure = node.allowInsecure;
+      if (node.obfs) item.obfs = node.obfs;
+      if (node.portRange) item.portRange = node.portRange;
       item.info =
         node.protocol === 'SlowDNS'
           ? 'SlowDNS • Protected Config'
-          : 'V2Ray • Protected';
+          : node.protocol === 'ZiVPN UDP'
+            ? 'ZiVPN UDP • Protected Config'
+            : 'V2Ray • Protected';
       item.pingMs = node.pingMs;
       item.isProtected = node.isProtected;
       return item;
