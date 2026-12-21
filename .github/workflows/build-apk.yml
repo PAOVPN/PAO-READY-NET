@@ -110,6 +110,11 @@ jobs:
           build_dnstt "x86_64" "amd64" "" "$NDK_BIN/x86_64-linux-android24-clang"
           build_dnstt "x86" "386" "" "$NDK_BIN/i686-linux-android24-clang"
 
+      - name: Set up Go 1.20.14 for Hysteria v1.3.5 (ZiVPN UDP)
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.20.14'
+
       - name: Build libhysteria.so (ZiVPN UDP Client) from source
         run: |
           mkdir -p app/src/main/jniLibs/arm64-v8a app/src/main/jniLibs/armeabi-v7a
