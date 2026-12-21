@@ -12320,37 +12320,28 @@ jobs:
           build_dnstt "x86_64" "amd64" "" "$NDK_BIN/x86_64-linux-android24-clang"
           build_dnstt "x86" "386" "" "$NDK_BIN/i686-linux-android24-clang"
 
-      - name: Fetch libhysteria.so (ZiVPN UDP Client)
+      - name: Build libhysteria.so (ZiVPN UDP Client) from source
         run: |
           mkdir -p app/src/main/jniLibs/arm64-v8a app/src/main/jniLibs/armeabi-v7a
+          rm -rf hysteria-src
+          git clone --depth 1 --branch v1.3.5 https://github.com/apernet/hysteria.git hysteria-src
+          cd hysteria-src
 
-          download_hysteria() {
-            local DEST="$1"
-            shift
-            for URL in "$@"; do
-              echo "Trying $URL ..."
-              if curl -fsSL -o "$DEST" "$URL" && [ -s "$DEST" ]; then
-                chmod +x "$DEST"
-                echo "Downloaded $DEST from $URL"
-                ls -lh "$DEST"
-                file "$DEST" || true
-                return 0
-              fi
-            done
-            rm -f "$DEST"
-            echo "ERROR: Failed to download $DEST from all candidate URLs"
-            return 1
-          }
+          CGO_ENABLED=0 GOOS=android GOARCH=arm64 go build -ldflags="-s -w" \\
+            -o ../app/src/main/jniLibs/arm64-v8a/libhysteria.so ./cmd
+          CGO_ENABLED=0 GOOS=android GOARCH=arm GOARM=7 go build -ldflags="-s -w" \\
+            -o ../app/src/main/jniLibs/armeabi-v7a/libhysteria.so ./cmd
 
-          download_hysteria "app/src/main/jniLibs/arm64-v8a/libhysteria.so" \\
-            "https://github.com/apernet/hysteria/releases/download/v1.3.5/hysteria-android-arm64" \\
-            "https://github.com/HyNetworks/hysteria/releases/download/v1.3.5/hysteria-android-arm64"
+          chmod +x ../app/src/main/jniLibs/arm64-v8a/libhysteria.so \\
+            ../app/src/main/jniLibs/armeabi-v7a/libhysteria.so
 
-          download_hysteria "app/src/main/jniLibs/armeabi-v7a/libhysteria.so" \\
-            "https://github.com/apernet/hysteria/releases/download/v1.3.5/hysteria-android-arm" \\
-            "https://github.com/apernet/hysteria/releases/download/v1.3.5/hysteria-android-armv7" \\
-            "https://github.com/HyNetworks/hysteria/releases/download/v1.3.5/hysteria-android-arm" \\
-            "https://github.com/HyNetworks/hysteria/releases/download/v1.3.5/hysteria-android-armv7"
+          ls -lh ../app/src/main/jniLibs/arm64-v8a/libhysteria.so \\
+            ../app/src/main/jniLibs/armeabi-v7a/libhysteria.so
+          file ../app/src/main/jniLibs/arm64-v8a/libhysteria.so \\
+            ../app/src/main/jniLibs/armeabi-v7a/libhysteria.so || true
+
+          cd ..
+          rm -rf hysteria-src
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
