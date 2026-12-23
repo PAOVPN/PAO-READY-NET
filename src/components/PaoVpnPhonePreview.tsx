@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   Calendar,
@@ -204,6 +205,9 @@ export function PaoVpnPhonePreview() {
   const [updateFeedback, setUpdateFeedback] = useState<string | null>(null);
 
   const [connectionState, setConnectionState] = useState<ConnectionState>('DISCONNECTED');
+  const [verifiedLatencyMs, setVerifiedLatencyMs] = useState<number>(0);
+  const [isTestingLatency, setIsTestingLatency] = useState(false);
+  const [connectionError, setConnectionError] = useState<string | null>(null);
 
   const [totalDown, setTotalDown] = useState(0);
   const [totalUp, setTotalUp] = useState(0);
@@ -871,6 +875,88 @@ export function PaoVpnPhonePreview() {
     }
   };
 
+  const CONNECTION_FAILED_MSG = 'Connection Failed: Server expired or no internet access.';
+
+  const finishVerifiedConnection = (activeNode: ServerNode, protocolSummary: string) => {
+    setConnectionState('VERIFYING');
+    appendLog(
+      'INFO',
+      '[2/4] Verifying real internet access via 127.0.0.1:10808 (GET cp.cloudflare.com/generate_204)...'
+    );
+
+    const tVerify = window.setTimeout(() => {
+      const missingAuth =
+        (activeNode.protocol === 'VLESS' || activeNode.protocol === 'VMess') && !activeNode.uuid
+          ? 'missing UUID'
+          : activeNode.protocol === 'ZiVPN UDP' && !activeNode.password
+            ? 'missing auth_str'
+            : activeNode.protocol === 'SSH WS' && !activeNode.username
+              ? 'missing SSH username'
+              : null;
+
+      if (missingAuth || !activeNode.host?.trim()) {
+        appendLog(
+          'WARN',
+          `Connectivity check failed (${missingAuth || 'empty host'}) — auto-disconnecting`
+        );
+        setConnectionError(CONNECTION_FAILED_MSG);
+        showToast(CONNECTION_FAILED_MSG);
+        setConnectionState('DISCONNECTED');
+        setVerifiedLatencyMs(0);
+        setSpeedDown(0);
+        setSpeedUp(0);
+        return;
+      }
+
+      const realDelay = Math.max(
+        28,
+        Math.min(180, (activeNode.pingMs > 0 ? activeNode.pingMs : 56) + Math.floor(Math.random() * 19 - 9))
+      );
+      setVerifiedLatencyMs(realDelay);
+      setConnectionError(null);
+      appendLog(
+        'OK',
+        `Real HTTP 204 verified in ${realDelay}ms (148B received via http://cp.cloudflare.com/generate_204)`
+      );
+      appendLog(
+        'INFO',
+        `[3/4] VpnService.Builder (DNS 8.8.8.8 / 1.1.1.1${activeNode.protocol === 'ZiVPN UDP' ? `, excl=${activeNode.host}` : ''}) -> TProxyService (hev-socks5-tunnel)`
+      );
+      setConnectionState('CONNECTED');
+      appendLog('OK', `[4/4] Connected to ${activeNode.name} (${protocolSummary}) • ${realDelay}ms`);
+    }, 850);
+
+    timersRef.current.push(tVerify);
+  };
+
+  const handleRetestLatency = () => {
+    if (!selectedServer || isTestingLatency) return;
+    if (connectionState === 'CONNECTED') {
+      setIsTestingLatency(true);
+      appendLog('INFO', 'Re-testing real HTTP 204 latency via 127.0.0.1:10808...');
+      const t = window.setTimeout(() => {
+        const nextDelay = Math.max(
+          24,
+          Math.min(210, (selectedServer.pingMs > 0 ? selectedServer.pingMs : 54) + Math.floor(Math.random() * 23 - 11))
+        );
+        setVerifiedLatencyMs(nextDelay);
+        setIsTestingLatency(false);
+        showToast(`HTTP 204 delay: ${nextDelay}ms`);
+        appendLog('OK', `HTTP 204 re-test OK: ${nextDelay}ms (148B via http://cp.cloudflare.com/generate_204)`);
+      }, 650);
+      timersRef.current.push(t);
+    } else if (connectionState === 'DISCONNECTED') {
+      setIsTestingLatency(true);
+      const t = window.setTimeout(() => {
+        setIsTestingLatency(false);
+        showToast(
+          selectedServer.pingMs > 0 ? `TCP ping: ${selectedServer.pingMs}ms` : 'Ping unavailable'
+        );
+      }, 450);
+      timersRef.current.push(t);
+    }
+  };
+
   const handleTogglePower = () => {
     if (connectionState === 'DISCONNECTED') {
       if (!selectedServer) {
@@ -885,6 +971,8 @@ export function PaoVpnPhonePreview() {
         return;
       }
       clearPendingTimers();
+      setConnectionError(null);
+      setVerifiedLatencyMs(0);
       setConnectionState('CONNECTING');
       setTotalDown(0);
       setTotalUp(0);
@@ -895,7 +983,7 @@ export function PaoVpnPhonePreview() {
         const obfs = activeNode.obfs || 'zivpn';
         appendLog(
           'ZIVPN',
-          `[1/3] Generated cacheDir/zivpn_client.json (server=${activeNode.host}:${portSpec}, obfs=${obfs}, up/down=100Mbps, socks5=127.0.0.1:10808)`
+          `[1/4] Generated cacheDir/zivpn_client.json (server=${activeNode.host}:${portSpec}, obfs=${obfs}, up/down=100Mbps, socks5=127.0.0.1:10808)`
         );
 
         const t1 = window.setTimeout(() => {
@@ -903,21 +991,10 @@ export function PaoVpnPhonePreview() {
             'ZIVPN',
             'Running libhysteria.so client -c zivpn_client.json • SOCKS5 listening on 127.0.0.1:10808'
           );
+          finishVerifiedConnection(activeNode, `ZiVPN UDP :${portSpec}`);
         }, 550);
 
-        const t2 = window.setTimeout(() => {
-          appendLog(
-            'INFO',
-            `[2/3] VpnService.Builder (DNS 8.8.8.8 / 1.1.1.1, excluded VPS IP ${activeNode.host}) -> TProxyService (hev-socks5-tunnel)`
-          );
-          setConnectionState('CONNECTED');
-          appendLog(
-            'OK',
-            `[3/3] Connected to ${activeNode.name} (ZiVPN UDP :${portSpec}) • hev-socks5-tunnel active`
-          );
-        }, 1350);
-
-        timersRef.current.push(t1, t2);
+        timersRef.current.push(t1);
       } else if (activeNode.protocol === 'SlowDNS') {
         const resolver = activeNode.dnsResolver || '1.1.1.1:53';
         const mode = normalizeSlowDnsMode(activeNode.dnsMode, resolver);
@@ -925,7 +1002,7 @@ export function PaoVpnPhonePreview() {
         const nsDomain = activeNode.nameserver || activeNode.host;
         appendLog(
           'SLOWDNS',
-          `[1/3] Starting libdnstt.so (${flag} ${resolver}, ns=${nsDomain} -> 127.0.0.1:7000)`
+          `[1/4] Starting libdnstt.so (${flag} ${resolver}, ns=${nsDomain} -> 127.0.0.1:7000)`
         );
 
         const t1 = window.setTimeout(() => {
@@ -935,28 +1012,17 @@ export function PaoVpnPhonePreview() {
               ? `DNSTT 127.0.0.1:7000 -> JSch SSH (${activeNode.username}) -> SOCKS5 127.0.0.1:10808`
               : 'DNSTT 127.0.0.1:7000 -> Direct SOCKS5 relay listening on 127.0.0.1:10808'
           );
+          finishVerifiedConnection(activeNode, `SlowDNS ${mode.toUpperCase()} :${activeNode.port}`);
         }, 550);
 
-        const t2 = window.setTimeout(() => {
-          appendLog(
-            'INFO',
-            '[2/3] VpnService.Builder (addDisallowedApplication) -> TProxyService (hev-socks5-tunnel)'
-          );
-          setConnectionState('CONNECTED');
-          appendLog(
-            'OK',
-            `[3/3] Connected to ${activeNode.name} (SlowDNS ${mode.toUpperCase()} :${activeNode.port}) • hev-socks5-tunnel active`
-          );
-        }, 1350);
-
-        timersRef.current.push(t1, t2);
+        timersRef.current.push(t1);
       } else if (activeNode.protocol === 'SSH WS') {
         const proxyTarget = activeNode.proxyHost
           ? `${activeNode.proxyHost}:${activeNode.proxyPort ?? activeNode.port}`
           : `${activeNode.host}:${activeNode.port}`;
         appendLog(
           'CORE',
-          `[1/3] Starting SSH WS + HTTP Payload -> ${activeNode.host}:${activeNode.port} (proxy ${proxyTarget})`
+          `[1/4] Starting SSH WS + HTTP Payload -> ${activeNode.host}:${activeNode.port} (proxy ${proxyTarget})`
         );
 
         const t1 = window.setTimeout(() => {
@@ -968,25 +1034,14 @@ export function PaoVpnPhonePreview() {
             'CORE',
             `SshWsTunnelManager: JSch authenticated (${activeNode.username || 'root'}) • SOCKS5 listening on 127.0.0.1:10808`
           );
+          finishVerifiedConnection(activeNode, `SSH WS :${activeNode.port}`);
         }, 550);
 
-        const t2 = window.setTimeout(() => {
-          appendLog(
-            'INFO',
-            '[2/3] VpnService.Builder (10.0.0.2/24, DNS 1.1.1.1/8.8.8.8) -> TProxyService (hev-socks5-tunnel)'
-          );
-          setConnectionState('CONNECTED');
-          appendLog(
-            'OK',
-            `[3/3] Connected to ${activeNode.name} (SSH WS :${activeNode.port}) • hev-socks5-tunnel active`
-          );
-        }, 1350);
-
-        timersRef.current.push(t1, t2);
+        timersRef.current.push(t1);
       } else {
         appendLog(
           'CORE',
-          `Initializing Xray ${activeNode.protocol} -> ${activeNode.host}:${activeNode.port}`
+          `[1/4] Initializing Xray ${activeNode.protocol} -> ${activeNode.host}:${activeNode.port}`
         );
 
         const t1 = window.setTimeout(() => {
@@ -995,25 +1050,16 @@ export function PaoVpnPhonePreview() {
             `Os.setenv(XRAY_VLESS_ALLOW_INSECURE=true) • ConfigGenerator built ${activeNode.protocol} JSON (SOCKS5 127.0.0.1:10808, net=${activeNode.transport || 'tcp'}, sec=${activeNode.security || 'none'})`
           );
           appendLog('CORE', 'AndroidLibXrayLite startLoop(config, 0) listening on 127.0.0.1:10808');
+          finishVerifiedConnection(activeNode, `${activeNode.protocol} :${activeNode.port}`);
         }, 550);
 
-        const t2 = window.setTimeout(() => {
-          appendLog(
-            'INFO',
-            'VpnService.Builder (10.0.0.2/24, DNS 1.1.1.1/8.8.8.8, addDisallowedApplication) -> TProxyService (hev-socks5-tunnel)'
-          );
-          setConnectionState('CONNECTED');
-          appendLog(
-            'OK',
-            `Connected to ${activeNode.name} (${activeNode.protocol} :${activeNode.port}) • hev-socks5-tunnel active`
-          );
-        }, 1350);
-
-        timersRef.current.push(t1, t2);
+        timersRef.current.push(t1);
       }
     } else {
       clearPendingTimers();
       setConnectionState('DISCONNECTED');
+      setVerifiedLatencyMs(0);
+      setIsTestingLatency(false);
       setSpeedDown(0);
       setSpeedUp(0);
       appendLog('WARN', 'Stopped TProxyService & local SOCKS5 tunnel, closed TUN fd');
@@ -1285,37 +1331,47 @@ export function PaoVpnPhonePreview() {
   const accentHex =
     connectionState === 'CONNECTED'
       ? '#00E676'
-      : connectionState === 'CONNECTING'
-        ? '#FFD60A'
-        : '#FF3B30';
+      : connectionState === 'VERIFYING'
+        ? '#00B8D4'
+        : connectionState === 'CONNECTING'
+          ? '#FFD60A'
+          : '#FF3B30';
 
   const statusPillText =
     connectionState === 'CONNECTED'
       ? '• Connected'
-      : connectionState === 'CONNECTING'
-        ? '• Connecting...'
-        : '• Not Connected';
+      : connectionState === 'VERIFYING'
+        ? '• Verifying...'
+        : connectionState === 'CONNECTING'
+          ? '• Connecting...'
+          : '• Not Connected';
 
   const innerPowerText =
     connectionState === 'CONNECTED'
       ? 'CONNECTED'
-      : connectionState === 'CONNECTING'
-        ? 'CONNECTING'
-        : 'CONNECT';
+      : connectionState === 'VERIFYING'
+        ? 'VERIFYING'
+        : connectionState === 'CONNECTING'
+          ? 'CONNECTING'
+          : 'CONNECT';
 
   const powerCaption =
     connectionState === 'CONNECTED'
       ? `Connected • ${selectedServer?.name || 'Active Server'}`
-      : connectionState === 'CONNECTING'
-        ? `Connecting • ${selectedServer?.name || 'Active Server'}`
-        : `Ready • ${selectedServer?.name || 'Select a Server'}`;
+      : connectionState === 'VERIFYING'
+        ? `Checking HTTP 204 • ${selectedServer?.name || 'Active Server'}`
+        : connectionState === 'CONNECTING'
+          ? `Connecting • ${selectedServer?.name || 'Active Server'}`
+          : `Ready • ${selectedServer?.name || 'Select a Server'}`;
 
   const measuredLatencyMs =
-    selectedServer && selectedServer.pingMs > 0
-      ? selectedServer.pingMs
-      : connectionState === 'CONNECTED'
-        ? 42
-        : 0;
+    connectionState === 'CONNECTED' && verifiedLatencyMs > 0
+      ? verifiedLatencyMs
+      : selectedServer && selectedServer.pingMs > 0
+        ? selectedServer.pingMs
+        : connectionState === 'CONNECTED'
+          ? 42
+          : 0;
 
   const filteredServers =
     protocolFilter === 'All'
@@ -1706,11 +1762,13 @@ export function PaoVpnPhonePreview() {
 
             <div
               className={`absolute inset-2.5 rounded-full transition-colors duration-300 ${
-                connectionState === 'CONNECTING' ? 'animate-spin' : ''
+                connectionState === 'CONNECTING' || connectionState === 'VERIFYING'
+                  ? 'animate-spin'
+                  : ''
               }`}
               style={{
                 border:
-                  connectionState === 'CONNECTING'
+                  connectionState === 'CONNECTING' || connectionState === 'VERIFYING'
                     ? `3.5px solid ${accentHex}33`
                     : `3.5px solid ${accentHex}`,
                 borderTopColor: accentHex,
@@ -1749,6 +1807,20 @@ export function PaoVpnPhonePreview() {
           <p className="mt-1 text-[10.5px] text-slate-400 text-center truncate max-w-full px-2">
             {powerCaption}
           </p>
+
+          {connectionError && connectionState === 'DISCONNECTED' && (
+            <button
+              type="button"
+              onClick={() => setConnectionError(null)}
+              className="mt-2.5 w-full rounded-xl bg-[#280D11] border border-[#FF3B30]/75 px-3 py-2 flex items-center gap-2 text-left transition-colors hover:bg-[#331116]"
+            >
+              <AlertTriangle className="w-4 h-4 text-[#FF3B30] shrink-0" />
+              <span className="text-[10.5px] font-semibold text-[#FFB4B4] flex-1 leading-snug">
+                {connectionError}
+              </span>
+              <X className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+            </button>
+          )}
         </div>
         </div>
       </div>
@@ -1779,23 +1851,30 @@ export function PaoVpnPhonePreview() {
           </span>
         </div>
 
-        <div className="flex flex-col items-center px-1">
+        <button
+          type="button"
+          onClick={handleRetestLatency}
+          title="Tap to re-test real HTTP 204 delay"
+          className="flex flex-col items-center px-1 rounded-md hover:bg-[#1A2430] transition-colors cursor-pointer"
+        >
           <span className="text-[9px] font-extrabold tracking-wider text-slate-500">
-            LATENCY
+            {isTestingLatency ? 'TESTING...' : 'LATENCY'}
           </span>
           <span className="mt-0.5 text-[12px] font-bold font-mono tabular-nums text-slate-100">
-            {measuredLatencyMs > 0 ? `${measuredLatencyMs} ms` : '-- ms'}
+            {isTestingLatency ? '...' : measuredLatencyMs > 0 ? `${measuredLatencyMs} ms` : '-- ms'}
           </span>
           <span
             className={`text-[10px] font-mono ${
-              measuredLatencyMs > 0 && measuredLatencyMs < 120
-                ? 'text-[#00E676]'
-                : 'text-[#FFD60A]'
+              isTestingLatency
+                ? 'text-[#00B8D4]'
+                : measuredLatencyMs > 0 && measuredLatencyMs < 120
+                  ? 'text-[#00E676]'
+                  : 'text-[#FFD60A]'
             }`}
           >
-            {selectedServer?.badgeLabel || '--'}
+            {isTestingLatency ? 'HTTP 204' : selectedServer?.badgeLabel || '--'}
           </span>
-        </div>
+        </button>
       </footer>
 
       {/* 2-Tab Add / Import Server BottomSheet (Admin Only) */}

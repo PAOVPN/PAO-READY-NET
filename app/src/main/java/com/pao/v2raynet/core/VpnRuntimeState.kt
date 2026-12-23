@@ -11,6 +11,7 @@ import java.util.Locale
 enum class TunnelState(val label: String) {
     DISCONNECTED("DISCONNECTED"),
     CONNECTING("CONNECTING..."),
+    VERIFYING("VERIFYING..."),
     CONNECTED("CONNECTED")
 }
 
@@ -32,11 +33,22 @@ data class TrafficSnapshot(
  */
 object VpnRuntimeState {
 
+    const val CONNECTION_FAILED_MESSAGE = "Connection Failed: Server expired or no internet access."
+
     private val _tunnelState = MutableStateFlow(TunnelState.DISCONNECTED)
     val tunnelState: StateFlow<TunnelState> = _tunnelState.asStateFlow()
 
     private val _traffic = MutableStateFlow(TrafficSnapshot())
     val traffic: StateFlow<TrafficSnapshot> = _traffic.asStateFlow()
+
+    private val _verifiedLatencyMs = MutableStateFlow(0)
+    val verifiedLatencyMs: StateFlow<Int> = _verifiedLatencyMs.asStateFlow()
+
+    private val _isTestingLatency = MutableStateFlow(false)
+    val isTestingLatency: StateFlow<Boolean> = _isTestingLatency.asStateFlow()
+
+    private val _connectionError = MutableStateFlow<String?>(null)
+    val connectionError: StateFlow<String?> = _connectionError.asStateFlow()
 
     private val _logs = MutableStateFlow(
         listOf(
@@ -47,9 +59,33 @@ object VpnRuntimeState {
 
     fun setState(state: TunnelState) {
         _tunnelState.value = state
-        if (state == TunnelState.DISCONNECTED) {
-            _traffic.update { it.copy(speedDownBps = 0L, speedUpBps = 0L) }
+        when (state) {
+            TunnelState.DISCONNECTED -> {
+                _traffic.update { it.copy(speedDownBps = 0L, speedUpBps = 0L) }
+                _verifiedLatencyMs.value = 0
+                _isTestingLatency.value = false
+            }
+            TunnelState.VERIFYING, TunnelState.CONNECTED -> {
+                _connectionError.value = null
+            }
+            TunnelState.CONNECTING -> Unit
         }
+    }
+
+    fun setVerifiedLatencyMs(latencyMs: Int) {
+        _verifiedLatencyMs.value = latencyMs.coerceAtLeast(0)
+    }
+
+    fun setTestingLatency(testing: Boolean) {
+        _isTestingLatency.value = testing
+    }
+
+    fun setConnectionError(message: String?) {
+        _connectionError.value = message
+    }
+
+    fun clearConnectionError() {
+        _connectionError.value = null
     }
 
     fun resetTraffic() {

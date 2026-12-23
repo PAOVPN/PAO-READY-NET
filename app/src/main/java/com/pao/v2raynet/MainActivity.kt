@@ -242,6 +242,9 @@ fun PaoV2RayApp() {
 
     val tunnelState by VpnRuntimeState.tunnelState.collectAsState()
     val traffic by VpnRuntimeState.traffic.collectAsState()
+    val verifiedLatencyMs by VpnRuntimeState.verifiedLatencyMs.collectAsState()
+    val isTestingLatency by VpnRuntimeState.isTestingLatency.collectAsState()
+    val connectionError by VpnRuntimeState.connectionError.collectAsState()
     val logs by VpnRuntimeState.logs.collectAsState()
 
     var servers by remember { mutableStateOf(initialBundle.servers) }
@@ -357,15 +360,29 @@ fun PaoV2RayApp() {
         }
     }
 
+    LaunchedEffect(connectionError) {
+        val err = connectionError
+        if (!err.isNullOrBlank()) {
+            Toast.makeText(context, err, Toast.LENGTH_LONG).show()
+        }
+    }
+
     LaunchedEffect(selectedServer?.id, tunnelState) {
         val node = selectedServer
         if (node == null) {
             measuredLatencyMs = 0
-        } else {
+        } else if (tunnelState == TunnelState.DISCONNECTED) {
             val measured = ServerRepository.measureServerLatencyMs(node)
             measuredLatencyMs = if (measured > 0) measured else node.pingMs
         }
     }
+
+    val displayedLatencyMs =
+        if (tunnelState == TunnelState.CONNECTED && verifiedLatencyMs > 0) {
+            verifiedLatencyMs
+        } else {
+            measuredLatencyMs
+        }
 
     LaunchedEffect(restoredCrash) {
         if (restoredCrash && isAdminMode) {
@@ -428,6 +445,7 @@ fun PaoV2RayApp() {
             return
         }
         isDisconnecting = false
+        VpnRuntimeState.clearConnectionError()
         try {
             val intent = Intent(context, PaoVpnService::class.java).apply {
                 action = PaoVpnService.ACTION_START
@@ -463,6 +481,37 @@ fun PaoV2RayApp() {
                 "WARN",
                 "Failed to stop VPN service (${t.javaClass.simpleName}): ${t.message}"
             )
+        }
+    }
+
+    fun retestLatency() {
+        val target = selectedServer ?: return
+        if (tunnelState == TunnelState.CONNECTED) {
+            if (isTestingLatency) return
+            try {
+                val intent = Intent(context, PaoVpnService::class.java).apply {
+                    action = PaoVpnService.ACTION_TEST_LATENCY
+                }
+                context.startService(intent)
+                Toast.makeText(context, "Testing real HTTP 204 delay...", Toast.LENGTH_SHORT).show()
+            } catch (t: Throwable) {
+                VpnRuntimeState.appendLog("WARN", "Latency test error: ${t.message}")
+            }
+        } else if (tunnelState == TunnelState.DISCONNECTED) {
+            scope.launch {
+                VpnRuntimeState.setTestingLatency(true)
+                try {
+                    val measured = ServerRepository.measureServerLatencyMs(target)
+                    measuredLatencyMs = if (measured > 0) measured else target.pingMs
+                    Toast.makeText(
+                        context,
+                        if (measured > 0) "TCP ping: ${measured}ms" else "Server ping timed out",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                } finally {
+                    VpnRuntimeState.setTestingLatency(false)
+                }
+            }
         }
     }
 
@@ -560,7 +609,7 @@ fun PaoV2RayApp() {
                     startVpnService()
                 }
             }
-            TunnelState.CONNECTING, TunnelState.CONNECTED -> {
+            TunnelState.CONNECTING, TunnelState.VERIFYING, TunnelState.CONNECTED -> {
                 stopVpnService()
             }
         }
@@ -662,8 +711,10 @@ fun PaoV2RayApp() {
                     totalUpBytes = traffic.totalUpBytes,
                     speedDownBps = traffic.speedDownBps,
                     totalDownBytes = traffic.totalDownBytes,
-                    latencyMs = measuredLatencyMs,
-                    protocolBadge = selectedServer?.protocol?.shortBadge ?: "--"
+                    latencyMs = displayedLatencyMs,
+                    isTestingLatency = isTestingLatency,
+                    protocolBadge = selectedServer?.protocol?.shortBadge ?: "--",
+                    onLatencyClick = { retestLatency() }
                 )
             }
         ) { innerPadding ->
@@ -696,7 +747,7 @@ fun PaoV2RayApp() {
                     servers = servers,
                     selectedServer = selectedServer,
                     lastSyncedLabel = lastSyncedLabel,
-                    latencyMs = measuredLatencyMs,
+                    latencyMs = displayedLatencyMs,
                     isAdminMode = isAdminMode,
                     isExpanded = isServerListExpanded,
                     onToggleExpand = { isServerListExpanded = !isServerListExpanded },
@@ -760,6 +811,47 @@ fun PaoV2RayApp() {
                     selectedServerName = selectedServer?.name,
                     onClick = { toggleVpnConnection() }
                 )
+
+                val errorBanner = connectionError
+                if (!errorBanner.isNullOrBlank() && tunnelState == TunnelState.DISCONNECTED) {
+                    Spacer(modifier = Modifier.height(14.dp))
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { VpnRuntimeState.clearConnectionError() },
+                        shape = RoundedCornerShape(12.dp),
+                        color = Color(0xFF280D11),
+                        border = BorderStroke(1.dp, DisconnectedRed.copy(alpha = 0.75f))
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Warning,
+                                contentDescription = null,
+                                tint = DisconnectedRed,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = errorBanner,
+                                color = Color(0xFFFFB4B4),
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Dismiss",
+                                tint = TextMuted,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                }
 
                 Spacer(modifier = Modifier.height(20.dp))
                 }
@@ -2176,10 +2268,15 @@ fun PowerButtonSection(
     selectedServerName: String?,
     onClick: () -> Unit
 ) {
+    val isSpinning = tunnelState == TunnelState.CONNECTING ||
+        tunnelState == TunnelState.VERIFYING ||
+        isDisconnecting
+
     val accentColor by animateColorAsState(
         targetValue = when {
             isDisconnecting -> ConnectingYellow
             tunnelState == TunnelState.CONNECTED -> NeonGreen
+            tunnelState == TunnelState.VERIFYING -> CyanBadge
             tunnelState == TunnelState.CONNECTING -> ConnectingYellow
             else -> DisconnectedRed
         },
@@ -2190,7 +2287,7 @@ fun PowerButtonSection(
     val infiniteTransition = rememberInfiniteTransition(label = "RingPulse")
     val pulseScale by infiniteTransition.animateFloat(
         initialValue = 1.0f,
-        targetValue = if (tunnelState == TunnelState.CONNECTING || isDisconnecting) 1.08f else 1.04f,
+        targetValue = if (isSpinning) 1.08f else 1.04f,
         animationSpec = infiniteRepeatable(
             animation = tween(1400, easing = FastOutSlowInEasing),
             repeatMode = RepeatMode.Reverse
@@ -2212,6 +2309,7 @@ fun PowerButtonSection(
     val innerLabel = when {
         isDisconnecting -> "DISCONNECTING"
         tunnelState == TunnelState.CONNECTED -> "CONNECTED"
+        tunnelState == TunnelState.VERIFYING -> "VERIFYING"
         tunnelState == TunnelState.CONNECTING -> "CONNECTING"
         else -> "CONNECT"
     }
@@ -2219,6 +2317,7 @@ fun PowerButtonSection(
     val statusPillText = when {
         isDisconnecting -> "• Disconnecting"
         tunnelState == TunnelState.CONNECTED -> "• Connected"
+        tunnelState == TunnelState.VERIFYING -> "• Verifying..."
         tunnelState == TunnelState.CONNECTING -> "• Connecting..."
         else -> "• Not Connected"
     }
@@ -2226,6 +2325,7 @@ fun PowerButtonSection(
     val captionText = when {
         isDisconnecting -> "Closing tunnel • ${selectedServerName ?: "Active Server"}"
         tunnelState == TunnelState.CONNECTED -> "Connected • ${selectedServerName ?: "Active Server"}"
+        tunnelState == TunnelState.VERIFYING -> "Checking HTTP 204 • ${selectedServerName ?: "Active Server"}"
         tunnelState == TunnelState.CONNECTING -> "Connecting • ${selectedServerName ?: "Active Server"}"
         else -> "Ready • ${selectedServerName ?: "Select a Server"}"
     }
@@ -2259,13 +2359,13 @@ fun PowerButtonSection(
             Canvas(
                 modifier = Modifier
                     .size(146.dp)
-                    .rotate(if (tunnelState == TunnelState.CONNECTING || isDisconnecting) sweepRotation else 0f)
+                    .rotate(if (isSpinning) sweepRotation else 0f)
             ) {
                 drawCircle(
                     color = accentColor.copy(alpha = 0.25f),
                     style = Stroke(width = 5.dp.toPx())
                 )
-                if (tunnelState == TunnelState.CONNECTING || isDisconnecting) {
+                if (isSpinning) {
                     drawArc(
                         color = accentColor,
                         startAngle = -90f,
@@ -2351,7 +2451,9 @@ fun BottomThreeColumnStatsRow(
     speedDownBps: Long,
     totalDownBytes: Long,
     latencyMs: Int,
-    protocolBadge: String
+    isTestingLatency: Boolean = false,
+    protocolBadge: String,
+    onLatencyClick: () -> Unit = {}
 ) {
     Surface(
         modifier = Modifier
@@ -2393,11 +2495,14 @@ fun BottomThreeColumnStatsRow(
                     .background(BorderSubtle)
             )
             StatColumnItem(
-                accentTint = if (latencyMs in 1..119) NeonGreen else ConnectingYellow,
-                label = "LATENCY",
-                primaryValue = if (latencyMs > 0) "$latencyMs ms" else "-- ms",
-                secondaryValue = protocolBadge,
-                modifier = Modifier.weight(1f)
+                accentTint = if (isTestingLatency) CyanBadge else if (latencyMs in 1..119) NeonGreen else ConnectingYellow,
+                label = if (isTestingLatency) "TESTING..." else "LATENCY",
+                primaryValue = if (isTestingLatency) "..." else if (latencyMs > 0) "$latencyMs ms" else "-- ms",
+                secondaryValue = if (isTestingLatency) "HTTP 204" else protocolBadge,
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(onClick = onLatencyClick)
             )
         }
     }

@@ -2,7 +2,7 @@ export type VpnProtocol = 'VLESS' | 'VMess' | 'Shadowsocks' | 'SSH WS' | 'SlowDN
 
 export type JsonProtocolKey = 'vless' | 'vmess' | 'shadowsocks' | 'ssh' | 'slowdns' | 'zivpn';
 
-export type ConnectionState = 'DISCONNECTED' | 'CONNECTING' | 'CONNECTED';
+export type ConnectionState = 'DISCONNECTED' | 'CONNECTING' | 'VERIFYING' | 'CONNECTED';
 
 export interface ServerNode {
   id: string;
