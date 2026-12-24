@@ -175,6 +175,9 @@ import com.pao.v2raynet.data.ServerRepository
 import com.pao.v2raynet.data.VipImportResult
 import com.pao.v2raynet.data.VpnProtocol
 import com.pao.v2raynet.service.PaoVpnService
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -246,6 +249,7 @@ fun PaoV2RayApp() {
     val verifiedLatencyMs by VpnRuntimeState.verifiedLatencyMs.collectAsState()
     val isTestingLatency by VpnRuntimeState.isTestingLatency.collectAsState()
     val connectionError by VpnRuntimeState.connectionError.collectAsState()
+    val connectedSinceMs by VpnRuntimeState.connectedSinceMs.collectAsState()
     val logs by VpnRuntimeState.logs.collectAsState()
 
     var servers by remember { mutableStateOf(initialBundle.servers) }
@@ -270,6 +274,8 @@ fun PaoV2RayApp() {
     var updateStatusMessage by remember { mutableStateOf<String?>(null) }
     var isDisconnecting by remember { mutableStateOf(false) }
     var measuredLatencyMs by remember { mutableStateOf(0) }
+    var pingResults by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
+    var isPingingAll by remember { mutableStateOf(false) }
 
     val restoredCrash = remember { CrashReporter.restorePendingCrashToLog(context) }
 
@@ -516,6 +522,42 @@ fun PaoV2RayApp() {
         }
     }
 
+    fun pingAllServers() {
+        val list = servers
+        if (list.isEmpty() || isPingingAll) return
+        scope.launch {
+            isPingingAll = true
+            try {
+                val results = coroutineScope {
+                    list.map { node ->
+                        async {
+                            val ms = ServerRepository.measureServerLatencyMs(node)
+                            node.id to ms
+                        }
+                    }.awaitAll()
+                }
+                val updated = pingResults.toMutableMap()
+                var reachable = 0
+                results.forEach { (id, ms) ->
+                    updated[id] = ms
+                    if (ms > 0) reachable++
+                }
+                pingResults = updated
+                val selectedId = selectedServer?.id
+                if (selectedId != null && tunnelState == TunnelState.DISCONNECTED) {
+                    updated[selectedId]?.let { selMs ->
+                        if (selMs > 0) measuredLatencyMs = selMs
+                    }
+                }
+                val summary = "Ping complete: $reachable/${list.size} online"
+                Toast.makeText(context, summary, Toast.LENGTH_SHORT).show()
+                VpnRuntimeState.appendLog("INFO", summary)
+            } finally {
+                isPingingAll = false
+            }
+        }
+    }
+
     val vpnPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -749,6 +791,9 @@ fun PaoV2RayApp() {
                     selectedServer = selectedServer,
                     lastSyncedLabel = lastSyncedLabel,
                     latencyMs = displayedLatencyMs,
+                    pingResults = pingResults,
+                    isPingingAll = isPingingAll,
+                    onPingAll = { pingAllServers() },
                     isAdminMode = isAdminMode,
                     isExpanded = isServerListExpanded,
                     onToggleExpand = { isServerListExpanded = !isServerListExpanded },
@@ -809,6 +854,7 @@ fun PaoV2RayApp() {
                 PowerButtonSection(
                     tunnelState = tunnelState,
                     isDisconnecting = isDisconnecting,
+                    connectedSinceMs = connectedSinceMs,
                     selectedServerName = selectedServer?.name,
                     onClick = { toggleVpnConnection() }
                 )
@@ -1604,12 +1650,19 @@ private fun CountryFlagBadge(
     }
 }
 
-private fun maskedNodeSubtitle(server: ServerNode): String {
-    return when (server.protocol) {
-        VpnProtocol.SLOWDNS -> "SlowDNS • Protected Config"
-        VpnProtocol.ZIVPN -> "ZiVPN UDP • Protected Config"
-        else -> "V2Ray • Protected"
-    }
+private fun latencyColor(ms: Int): Color = when {
+    ms in 1..119 -> NeonGreen
+    ms in 120..249 -> ConnectingYellow
+    ms >= 250 -> DisconnectedRed
+    else -> TextMuted
+}
+
+private fun formatSessionDuration(totalSeconds: Long): String {
+    val safe = totalSeconds.coerceAtLeast(0L)
+    val hrs = safe / 3600L
+    val mins = (safe % 3600L) / 60L
+    val secs = safe % 60L
+    return String.format(Locale.US, "%02d:%02d:%02d", hrs, mins, secs)
 }
 
 @Composable
@@ -1789,6 +1842,9 @@ fun ServerNodeSelectorSection(
     selectedServer: ServerNode?,
     lastSyncedLabel: String,
     latencyMs: Int,
+    pingResults: Map<String, Int>,
+    isPingingAll: Boolean,
+    onPingAll: () -> Unit,
     isAdminMode: Boolean,
     isExpanded: Boolean,
     onToggleExpand: () -> Unit,
@@ -1804,7 +1860,7 @@ fun ServerNodeSelectorSection(
     }
 
     Column(modifier = Modifier.fillMaxWidth()) {
-        // Header row: SERVER NODE (count) + Synced <date>
+        // Header row: SERVER NODE (count) + Ping All button + Synced <date>
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1812,13 +1868,56 @@ fun ServerNodeSelectorSection(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Text(
-                text = "SERVER NODE (${servers.size})",
-                color = CyanBadge,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.ExtraBold,
-                letterSpacing = 0.8.sp
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "SERVER NODE (${servers.size})",
+                    color = CyanBadge,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    letterSpacing = 0.8.sp
+                )
+                Surface(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .clickable(enabled = !isPingingAll && servers.isNotEmpty(), onClick = onPingAll),
+                    shape = RoundedCornerShape(50),
+                    color = if (isPingingAll) CyanBadge.copy(alpha = 0.16f) else CardSurface,
+                    border = BorderStroke(
+                        1.dp,
+                        if (isPingingAll) CyanBadge.copy(alpha = 0.7f) else BorderSubtle
+                    )
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        if (isPingingAll) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(10.dp),
+                                color = CyanBadge,
+                                strokeWidth = 1.5.dp
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.Speed,
+                                contentDescription = "Ping All",
+                                tint = NeonGreen,
+                                modifier = Modifier.size(11.dp)
+                            )
+                        }
+                        Text(
+                            text = if (isPingingAll) "Pinging..." else "Ping All",
+                            color = if (isPingingAll) CyanBadge else TextPrimary,
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
             Text(
                 text = if (lastSyncedLabel.equals("Not synced", ignoreCase = true)) {
                     "Not synced"
@@ -1826,8 +1925,10 @@ fun ServerNodeSelectorSection(
                     "Synced $lastSyncedLabel"
                 },
                 color = TextSecondary,
-                fontSize = 11.sp,
-                fontFamily = FontFamily.Monospace
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
 
@@ -1888,21 +1989,31 @@ fun ServerNodeSelectorSection(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    Spacer(modifier = Modifier.height(2.dp))
-                    Text(
-                        text = if (selectedServer == null) {
-                            "Tap Update Servers or import VIP Config"
-                        } else {
-                            maskedNodeSubtitle(selectedServer)
-                        },
-                        color = TextSecondary,
-                        fontSize = 11.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    if (selectedServer == null) {
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = "Tap Update Servers or import VIP Config",
+                            color = TextSecondary,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
 
                 if (selectedServer != null) {
+                    val hasTestedSel = pingResults.containsKey(selectedServer.id)
+                    val selMs = if (latencyMs > 0) latencyMs else (pingResults[selectedServer.id] ?: selectedServer.pingMs)
+                    val selPingLabel = when {
+                        selMs > 0 -> "$selMs ms"
+                        hasTestedSel -> "Timeout"
+                        else -> "-- ms"
+                    }
+                    val selPingColor = when {
+                        selMs > 0 -> latencyColor(selMs)
+                        hasTestedSel -> DisconnectedRed
+                        else -> TextMuted
+                    }
                     Spacer(modifier = Modifier.width(6.dp))
                     Box(
                         modifier = Modifier
@@ -1920,17 +2031,12 @@ fun ServerNodeSelectorSection(
                         )
                     }
                     Spacer(modifier = Modifier.width(6.dp))
-                    val signalColor = when {
-                        latencyMs in 1..119 -> NeonGreen
-                        latencyMs in 120..299 -> ConnectingYellow
-                        latencyMs >= 300 -> DisconnectedRed
-                        else -> TextSecondary
-                    }
-                    Icon(
-                        imageVector = Icons.Rounded.SignalCellularAlt,
-                        contentDescription = "Signal",
-                        tint = signalColor,
-                        modifier = Modifier.size(16.dp)
+                    Text(
+                        text = selPingLabel,
+                        color = selPingColor,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace
                     )
                     if (isAdminMode || !selectedServer.isProtected) {
                         Spacer(modifier = Modifier.width(6.dp))
@@ -2121,16 +2227,22 @@ fun ServerNodeSelectorSection(
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis
                                             )
-                                            Text(
-                                                text = maskedNodeSubtitle(node),
-                                                color = TextSecondary,
-                                                fontSize = 10.sp,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
                                         }
 
                                         Spacer(modifier = Modifier.width(6.dp))
+
+                                        val nodeTested = pingResults.containsKey(node.id)
+                                        val nodeMs = if (nodeTested) (pingResults[node.id] ?: 0) else node.pingMs
+                                        val nodePingText = when {
+                                            nodeMs > 0 -> "$nodeMs ms"
+                                            nodeTested -> "Timeout"
+                                            else -> "-- ms"
+                                        }
+                                        val nodePingColor = when {
+                                            nodeMs > 0 -> latencyColor(nodeMs)
+                                            nodeTested -> DisconnectedRed
+                                            else -> TextMuted
+                                        }
 
                                         Column(horizontalAlignment = Alignment.End) {
                                             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -2149,12 +2261,13 @@ fun ServerNodeSelectorSection(
                                                         fontFamily = FontFamily.Monospace
                                                     )
                                                 }
-                                                Spacer(modifier = Modifier.width(4.dp))
-                                                Icon(
-                                                    imageVector = Icons.Rounded.SignalCellularAlt,
-                                                    contentDescription = "Signal",
-                                                    tint = if (node.pingMs in 1..119) NeonGreen else CyanBadge,
-                                                    modifier = Modifier.size(14.dp)
+                                                Spacer(modifier = Modifier.width(5.dp))
+                                                Text(
+                                                    text = nodePingText,
+                                                    color = nodePingColor,
+                                                    fontSize = 9.5.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontFamily = FontFamily.Monospace
                                                 )
                                             }
 
@@ -2242,12 +2355,27 @@ fun ServerNodeSelectorSection(
 fun PowerButtonSection(
     tunnelState: TunnelState,
     isDisconnecting: Boolean,
+    connectedSinceMs: Long = 0L,
     selectedServerName: String?,
     onClick: () -> Unit
 ) {
     val isSpinning = tunnelState == TunnelState.CONNECTING ||
         tunnelState == TunnelState.VERIFYING ||
         isDisconnecting
+    val isConnected = tunnelState == TunnelState.CONNECTED && !isDisconnecting
+
+    var elapsedSeconds by remember { mutableStateOf(0L) }
+    LaunchedEffect(tunnelState, connectedSinceMs) {
+        if (tunnelState == TunnelState.CONNECTED) {
+            val anchorMs = if (connectedSinceMs > 0L) connectedSinceMs else System.currentTimeMillis()
+            while (true) {
+                elapsedSeconds = ((System.currentTimeMillis() - anchorMs) / 1000L).coerceAtLeast(0L)
+                delay(1000L)
+            }
+        } else {
+            elapsedSeconds = 0L
+        }
+    }
 
     val accentColor by animateColorAsState(
         targetValue = when {
@@ -2264,12 +2392,34 @@ fun PowerButtonSection(
     val infiniteTransition = rememberInfiniteTransition(label = "RingPulse")
     val pulseScale by infiniteTransition.animateFloat(
         initialValue = 1.0f,
-        targetValue = if (isSpinning) 1.08f else 1.04f,
+        targetValue = when {
+            isSpinning -> 1.08f
+            isConnected -> 1.11f
+            else -> 1.03f
+        },
         animationSpec = infiniteRepeatable(
-            animation = tween(1400, easing = FastOutSlowInEasing),
+            animation = tween(if (isConnected) 1800 else 1400, easing = FastOutSlowInEasing),
             repeatMode = RepeatMode.Reverse
         ),
         label = "PulseScale"
+    )
+    val glowWaveScale by infiniteTransition.animateFloat(
+        initialValue = 0.86f,
+        targetValue = 1.18f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(2200, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "GlowWaveScale"
+    )
+    val glowWaveAlpha by infiniteTransition.animateFloat(
+        initialValue = 0.42f,
+        targetValue = 0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(2200, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "GlowWaveAlpha"
     )
     val sweepRotation by infiniteTransition.animateFloat(
         initialValue = 0f,
@@ -2279,7 +2429,7 @@ fun PowerButtonSection(
     )
 
     val buttonScale by animateFloatAsState(
-        targetValue = if (tunnelState == TunnelState.CONNECTED) 1.03f else 1f,
+        targetValue = if (isConnected) 1.03f else 1f,
         label = "ButtonScale"
     )
 
@@ -2312,9 +2462,22 @@ fun PowerButtonSection(
         verticalArrangement = Arrangement.Center
     ) {
         Box(
-            modifier = Modifier.size(172.dp),
+            modifier = Modifier.size(182.dp),
             contentAlignment = Alignment.Center
         ) {
+            if (isConnected) {
+                Canvas(
+                    modifier = Modifier
+                        .size(164.dp)
+                        .scale(glowWaveScale)
+                ) {
+                    drawCircle(
+                        color = NeonGreen.copy(alpha = glowWaveAlpha),
+                        style = Stroke(width = 2.5.dp.toPx())
+                    )
+                }
+            }
+
             Canvas(
                 modifier = Modifier
                     .size(172.dp)
@@ -2323,8 +2486,8 @@ fun PowerButtonSection(
                 drawCircle(
                     brush = Brush.radialGradient(
                         colors = listOf(
-                            accentColor.copy(alpha = 0.28f),
-                            accentColor.copy(alpha = 0.08f),
+                            accentColor.copy(alpha = if (isConnected) 0.36f else 0.24f),
+                            accentColor.copy(alpha = if (isConnected) 0.13f else 0.07f),
                             Color.Transparent
                         ),
                         center = Offset(size.width / 2f, size.height / 2f),
@@ -2393,19 +2556,41 @@ fun PowerButtonSection(
 
         Spacer(modifier = Modifier.height(8.dp))
 
-        Box(
-            modifier = Modifier
-                .clip(RoundedCornerShape(50))
-                .background(accentColor.copy(alpha = 0.14f))
-                .border(1.dp, accentColor.copy(alpha = 0.45f), RoundedCornerShape(50))
-                .padding(horizontal = 14.dp, vertical = 4.dp)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text(
-                text = statusPillText,
-                color = accentColor,
-                fontSize = 11.5.sp,
-                fontWeight = FontWeight.Bold
-            )
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .background(accentColor.copy(alpha = 0.14f))
+                    .border(1.dp, accentColor.copy(alpha = 0.45f), RoundedCornerShape(50))
+                    .padding(horizontal = 14.dp, vertical = 4.dp)
+            ) {
+                Text(
+                    text = statusPillText,
+                    color = accentColor,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+            if (isConnected) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(CardSurface)
+                        .border(1.dp, NeonGreen.copy(alpha = 0.35f), RoundedCornerShape(50))
+                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        text = formatSessionDuration(elapsedSeconds),
+                        color = TextPrimary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+            }
         }
 
         Spacer(modifier = Modifier.height(5.dp))

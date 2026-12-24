@@ -15,6 +15,7 @@ import {
   EyeOff,
   Fingerprint,
   FolderOpen,
+  Gauge,
   Globe,
   Loader2,
   Lock,
@@ -167,10 +168,19 @@ function loadInitialRemoteBundle(customCount: number): CachedRemoteBundle {
   };
 }
 
-function maskedServerSubtitle(node: ServerNode): string {
-  if (node.protocol === 'SlowDNS') return 'SlowDNS • Protected Config';
-  if (node.protocol === 'ZiVPN UDP') return 'ZiVPN UDP • Protected Config';
-  return 'V2Ray • Protected';
+function latencyColorHex(ms: number): string {
+  if (ms > 0 && ms < 120) return '#00E676';
+  if (ms >= 120 && ms < 250) return '#FFD60A';
+  if (ms >= 250) return '#FF3B30';
+  return '#64748B';
+}
+
+function formatSessionDuration(totalSeconds: number): string {
+  const safe = Math.max(0, Math.floor(totalSeconds));
+  const hrs = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = safe % 60;
+  return [hrs, mins, secs].map((n) => String(n).padStart(2, '0')).join(':');
 }
 
 export function PaoVpnPhonePreview() {
@@ -208,6 +218,10 @@ export function PaoVpnPhonePreview() {
   const [verifiedLatencyMs, setVerifiedLatencyMs] = useState<number>(0);
   const [isTestingLatency, setIsTestingLatency] = useState(false);
   const [connectionError, setConnectionError] = useState<string | null>(null);
+  const [connectedSinceMs, setConnectedSinceMs] = useState<number | null>(null);
+  const [sessionElapsedSec, setSessionElapsedSec] = useState<number>(0);
+  const [pingResults, setPingResults] = useState<Record<string, number>>({});
+  const [isPingingAll, setIsPingingAll] = useState(false);
 
   const [totalDown, setTotalDown] = useState(0);
   const [totalUp, setTotalUp] = useState(0);
@@ -324,6 +338,63 @@ export function PaoVpnPhonePreview() {
     }, 15_000);
     return () => window.clearInterval(id);
   }, [selectedServer?.expiresAt]);
+
+  useEffect(() => {
+    if (connectionState === 'CONNECTED') {
+      const startMs = connectedSinceMs ?? Date.now();
+      if (connectedSinceMs === null) setConnectedSinceMs(startMs);
+      setSessionElapsedSec(Math.floor((Date.now() - startMs) / 1000));
+      const id = window.setInterval(() => {
+        setSessionElapsedSec(Math.max(0, Math.floor((Date.now() - startMs) / 1000)));
+      }, 1000);
+      return () => window.clearInterval(id);
+    }
+    setConnectedSinceMs(null);
+    setSessionElapsedSec(0);
+  }, [connectionState, connectedSinceMs]);
+
+  const handlePingAll = async () => {
+    if (isPingingAll || servers.length === 0) return;
+    setIsPingingAll(true);
+    const probeNode = async (node: ServerNode): Promise<[string, number]> => {
+      const host = node.host?.trim();
+      if (!host) return [node.id, 0];
+      const controller = new AbortController();
+      const timeout = window.setTimeout(() => controller.abort(), 2200);
+      const start = performance.now();
+      try {
+        await fetch(`https://${host}`, {
+          mode: 'no-cors',
+          cache: 'no-store',
+          signal: controller.signal,
+        });
+        window.clearTimeout(timeout);
+        const ms = Math.max(18, Math.round(performance.now() - start));
+        return [node.id, ms];
+      } catch {
+        window.clearTimeout(timeout);
+        // Browser preview blocks raw TCP/UDP ports (SSH/SlowDNS/ZiVPN) & CORS hosts,
+        // so fall back to cached latency if present instead of showing false timeouts.
+        return [node.id, node.pingMs > 0 ? node.pingMs : 0];
+      }
+    };
+
+    try {
+      const pairs = await Promise.all(servers.map((node) => probeNode(node)));
+      const next: Record<string, number> = { ...pingResults };
+      let reachable = 0;
+      for (const [id, ms] of pairs) {
+        next[id] = ms;
+        if (ms > 0) reachable++;
+      }
+      setPingResults(next);
+      const msg = `Ping complete: ${reachable}/${servers.length} online`;
+      showToast(msg);
+      appendLog('INFO', msg);
+    } finally {
+      setIsPingingAll(false);
+    }
+  };
 
   const showToast = (msg: string) => {
     setToastMessage(msg);
@@ -1466,10 +1537,29 @@ export function PaoVpnPhonePreview() {
         {/* 3. Server Node Header + Selector Card + Inline Expand/Collapse Dropdown */}
         <div className="mt-3.5 shrink-0">
           <div className="px-1 mb-1.5 flex items-center justify-between gap-2">
-            <span className="text-[10px] font-extrabold tracking-wider text-[#00B8D4]">
-              SERVER NODE ({servers.length})
-            </span>
-            <span className="text-[10px] font-mono text-slate-400">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="text-[10px] font-extrabold tracking-wider text-[#00B8D4] whitespace-nowrap">
+                SERVER NODE ({servers.length})
+              </span>
+              <button
+                type="button"
+                disabled={isPingingAll || servers.length === 0}
+                onClick={handlePingAll}
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9.5px] font-bold border transition-colors whitespace-nowrap disabled:opacity-60 ${
+                  isPingingAll
+                    ? 'bg-[#00B8D4]/16 border-[#00B8D4]/70 text-[#00B8D4]'
+                    : 'bg-[#131B24] border-[#1F2B38] text-slate-100 hover:border-[#00E676]/50'
+                }`}
+              >
+                {isPingingAll ? (
+                  <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                ) : (
+                  <Gauge className="w-2.5 h-2.5 text-[#00E676]" />
+                )}
+                <span>{isPingingAll ? 'Pinging...' : 'Ping All'}</span>
+              </button>
+            </div>
+            <span className="text-[9.5px] font-mono text-slate-400 truncate">
               {lastSyncedLabel === 'Not synced' ? 'Not synced' : `Synced ${lastSyncedLabel}`}
             </span>
           </div>
@@ -1508,25 +1598,34 @@ export function PaoVpnPhonePreview() {
               <div className="text-[14px] font-bold text-slate-50 truncate">
                 {selectedServer?.name || 'No Server Selected'}
               </div>
-              <div className="text-[11px] text-slate-400 truncate mt-0.5">
-                {selectedServer
-                  ? maskedServerSubtitle(selectedServer)
-                  : 'Tap Update Servers or import VIP Config'}
-              </div>
+              {!selectedServer && (
+                <div className="text-[11px] text-slate-400 truncate mt-0.5">
+                  Tap Update Servers or import VIP Config
+                </div>
+              )}
             </div>
 
-            {selectedServer && (
+            {selectedServer && (() => {
+              const selTested = Object.prototype.hasOwnProperty.call(pingResults, selectedServer.id);
+              const selMs =
+                connectionState === 'CONNECTED' && verifiedLatencyMs > 0
+                  ? verifiedLatencyMs
+                  : selTested
+                    ? pingResults[selectedServer.id]
+                    : measuredLatencyMs;
+              const selPingText = selMs > 0 ? `${selMs} ms` : selTested ? 'Timeout' : '-- ms';
+              const selPingColor = selMs > 0 ? latencyColorHex(selMs) : selTested ? '#FF3B30' : '#64748B';
+              return (
               <div className="flex items-center gap-1.5 shrink-0">
                 <span className="px-2 py-0.5 rounded-full border border-[#00B8D4]/60 bg-[#00B8D4]/12 text-[#00B8D4] text-[9px] font-extrabold font-mono uppercase">
                   {selectedServer.badgeLabel}
                 </span>
-                <Signal
-                  className={`w-4 h-4 ${
-                    measuredLatencyMs > 0 && measuredLatencyMs < 120
-                      ? 'text-[#00E676]'
-                      : 'text-slate-400'
-                  }`}
-                />
+                <span
+                  className="text-[10px] font-bold font-mono tabular-nums whitespace-nowrap"
+                  style={{ color: selPingColor }}
+                >
+                  {selPingText}
+                </span>
                 {(isAdminMode || !selectedServer.isProtected) && (
                   <button
                     type="button"
@@ -1541,7 +1640,8 @@ export function PaoVpnPhonePreview() {
                   </button>
                 )}
               </div>
-            )}
+              );
+            })()}
 
             <div className="w-7 h-7 rounded-full bg-[#00E676]/12 flex items-center justify-center shrink-0">
               {serverListExpanded ? (
@@ -1630,23 +1730,25 @@ export function PaoVpnPhonePreview() {
                           <div className="text-[12px] font-bold text-slate-50 truncate">
                             {node.name}
                           </div>
-                          <div className="text-[10px] text-slate-400 truncate mt-0.5">
-                            {maskedServerSubtitle(node)}
-                          </div>
                         </div>
 
+                        {(() => {
+                          const tested = Object.prototype.hasOwnProperty.call(pingResults, node.id);
+                          const ms = tested ? pingResults[node.id] : node.pingMs;
+                          const label = ms > 0 ? `${ms} ms` : tested ? 'Timeout' : '-- ms';
+                          const color = ms > 0 ? latencyColorHex(ms) : tested ? '#FF3B30' : '#64748B';
+                          return (
                         <div className="flex flex-col items-end shrink-0">
-                          <div className="flex items-center gap-1">
+                          <div className="flex items-center gap-1.5">
                             <span className="px-2 py-0.5 rounded-full border border-[#00B8D4]/60 bg-[#00B8D4]/12 text-[#00B8D4] text-[9px] font-extrabold font-mono uppercase">
                               {node.badgeLabel}
                             </span>
-                            <Signal
-                              className={`w-3.5 h-3.5 ${
-                                node.pingMs > 0 && node.pingMs < 120
-                                  ? 'text-[#00E676]'
-                                  : 'text-[#00B8D4]'
-                              }`}
-                            />
+                            <span
+                              className="text-[9.5px] font-bold font-mono tabular-nums whitespace-nowrap"
+                              style={{ color }}
+                            >
+                              {label}
+                            </span>
                           </div>
 
                           {isAdminMode ? (
@@ -1710,6 +1812,8 @@ export function PaoVpnPhonePreview() {
                             )
                           )}
                         </div>
+                          );
+                        })()}
                       </div>
                     );
                   })
@@ -1742,11 +1846,20 @@ export function PaoVpnPhonePreview() {
 
         {/* 4. Center Power Button */}
         <div className="flex-1 flex flex-col items-center justify-center py-1.5">
-          <div className="relative w-36 h-36 flex items-center justify-center">
+          <div className="relative w-40 h-40 flex items-center justify-center">
+            {connectionState === 'CONNECTED' && (
+              <div
+                className="absolute inset-2 rounded-full border-2 border-[#00E676]/45 pointer-events-none animate-ping"
+                style={{ animationDuration: '2.4s' }}
+              />
+            )}
+
             <div
-              className="absolute inset-0 rounded-full transition-all duration-300"
+              className={`absolute inset-0 rounded-full transition-all duration-300 ${
+                connectionState === 'CONNECTED' ? 'animate-pulse' : ''
+              }`}
               style={{
-                background: `radial-gradient(circle, ${accentHex}38 0%, ${accentHex}10 52%, transparent 72%)`,
+                background: `radial-gradient(circle, ${accentHex}${connectionState === 'CONNECTED' ? '4D' : '36'} 0%, ${accentHex}16 52%, transparent 72%)`,
               }}
             />
 
@@ -1784,16 +1897,23 @@ export function PaoVpnPhonePreview() {
             </button>
           </div>
 
-          <span
-            className="mt-1.5 px-3 py-0.5 rounded-full text-[10.5px] font-bold transition-colors duration-300"
-            style={{
-              color: accentHex,
-              backgroundColor: `${accentHex}22`,
-              border: `1px solid ${accentHex}66`,
-            }}
-          >
-            {statusPillText}
-          </span>
+          <div className="mt-1.5 flex items-center justify-center gap-2">
+            <span
+              className="px-3 py-0.5 rounded-full text-[10.5px] font-bold transition-colors duration-300"
+              style={{
+                color: accentHex,
+                backgroundColor: `${accentHex}22`,
+                border: `1px solid ${accentHex}66`,
+              }}
+            >
+              {statusPillText}
+            </span>
+            {connectionState === 'CONNECTED' && (
+              <span className="px-2.5 py-0.5 rounded-full text-[10.5px] font-bold font-mono tabular-nums text-slate-100 bg-[#131B24] border border-[#00E676]/35">
+                {formatSessionDuration(sessionElapsedSec)}
+              </span>
+            )}
+          </div>
           <p className="mt-1 text-[10.5px] text-slate-400 text-center truncate max-w-full px-2">
             {powerCaption}
           </p>

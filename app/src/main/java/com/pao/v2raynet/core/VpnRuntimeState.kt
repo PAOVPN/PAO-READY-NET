@@ -50,6 +50,9 @@ object VpnRuntimeState {
     private val _connectionError = MutableStateFlow<String?>(null)
     val connectionError: StateFlow<String?> = _connectionError.asStateFlow()
 
+    private val _connectedSinceMs = MutableStateFlow(0L)
+    val connectedSinceMs: StateFlow<Long> = _connectedSinceMs.asStateFlow()
+
     private val _logs = MutableStateFlow(
         listOf(
             LogEntry(now(), "INFO", "PAO V2Ray NET Engine ready • Waiting for connection")
@@ -64,9 +67,16 @@ object VpnRuntimeState {
                 _traffic.update { it.copy(speedDownBps = 0L, speedUpBps = 0L) }
                 _verifiedLatencyMs.value = 0
                 _isTestingLatency.value = false
+                _connectedSinceMs.value = 0L
             }
-            TunnelState.VERIFYING, TunnelState.CONNECTED -> {
+            TunnelState.VERIFYING -> {
                 _connectionError.value = null
+            }
+            TunnelState.CONNECTED -> {
+                _connectionError.value = null
+                if (_connectedSinceMs.value == 0L) {
+                    _connectedSinceMs.value = System.currentTimeMillis()
+                }
             }
             TunnelState.CONNECTING -> Unit
         }
