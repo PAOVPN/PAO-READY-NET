@@ -1505,13 +1505,8 @@ export function PaoVpnPhonePreview() {
             )}
 
             <div className="flex-1 min-w-0">
-              <div className="flex items-center gap-1.5">
-                <span className="text-[14px] font-bold text-slate-50 truncate">
-                  {selectedServer?.name || 'No Server Selected'}
-                </span>
-                {selectedServer?.isProtected && (
-                  <Lock className="w-3 h-3 text-[#2979FF] shrink-0" />
-                )}
+              <div className="text-[14px] font-bold text-slate-50 truncate">
+                {selectedServer?.name || 'No Server Selected'}
               </div>
               <div className="text-[11px] text-slate-400 truncate mt-0.5">
                 {selectedServer
@@ -1632,13 +1627,8 @@ export function PaoVpnPhonePreview() {
                         />
 
                         <div className="flex-1 min-w-0">
-                          <div className="flex items-center gap-1">
-                            <span className="text-[12px] font-bold text-slate-50 truncate">
-                              {node.name}
-                            </span>
-                            {node.isProtected && (
-                              <Lock className="w-3 h-3 text-[#2979FF] shrink-0" />
-                            )}
+                          <div className="text-[12px] font-bold text-slate-50 truncate">
+                            {node.name}
                           </div>
                           <div className="text-[10px] text-slate-400 truncate mt-0.5">
                             {maskedServerSubtitle(node)}
