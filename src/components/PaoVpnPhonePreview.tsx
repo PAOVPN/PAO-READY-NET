@@ -355,7 +355,14 @@ export function PaoVpnPhonePreview() {
   const handlePingAll = async () => {
     if (isPingingAll || servers.length === 0) return;
     setIsPingingAll(true);
-    setPingResults({});
+
+    const activeId = connectionState === 'CONNECTED' ? selectedServer?.id ?? null : null;
+    const activeMs = connectionState === 'CONNECTED' ? verifiedLatencyMs : 0;
+    const initialResults: Record<string, number> = {};
+    if (activeId && activeMs > 0) {
+      initialResults[activeId] = activeMs;
+    }
+    setPingResults(initialResults);
 
     const hasRequiredCredentials = (node: ServerNode): boolean => {
       if (node.expiresAt && isDateExpired(node.expiresAt)) return false;
@@ -368,11 +375,14 @@ export function PaoVpnPhonePreview() {
     };
 
     const probeNode = async (node: ServerNode): Promise<[string, number]> => {
+      if (activeId && node.id === activeId && activeMs > 0) {
+        return [node.id, activeMs];
+      }
       if (!hasRequiredCredentials(node)) return [node.id, 0];
       const host = node.host?.trim();
       if (!host) return [node.id, 0];
       const controller = new AbortController();
-      const timeout = window.setTimeout(() => controller.abort(), 5000);
+      const timeout = window.setTimeout(() => controller.abort(), 6500);
       const start = performance.now();
       try {
         await fetch(`https://${host}`, {
@@ -385,15 +395,13 @@ export function PaoVpnPhonePreview() {
         return [node.id, ms];
       } catch {
         window.clearTimeout(timeout);
-        // Browser sandbox cannot open raw Xray/SSH/SlowDNS/ZiVPN UDP sockets.
-        // Return 0 (Offline) on timeout or unreachable; use cached value only if non-expired & valid.
         return [node.id, 0];
       }
     };
 
     try {
       const pairs = await Promise.all(servers.map((node) => probeNode(node)));
-      const next: Record<string, number> = {};
+      const next: Record<string, number> = { ...initialResults };
       let reachable = 0;
       for (const [id, ms] of pairs) {
         next[id] = ms;

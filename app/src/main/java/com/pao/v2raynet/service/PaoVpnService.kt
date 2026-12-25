@@ -19,6 +19,7 @@ import com.pao.v2raynet.MainActivity
 import com.pao.v2raynet.R
 import com.pao.v2raynet.core.ConfigGenerator
 import com.pao.v2raynet.core.CrashReporter
+import com.pao.v2raynet.core.RealLatencyTester
 import com.pao.v2raynet.core.SecurityGuard
 import com.pao.v2raynet.core.SlowDnsTunnelManager
 import com.pao.v2raynet.core.SshWsTunnelManager
@@ -45,7 +46,6 @@ import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
-import javax.net.ssl.SSLSocketFactory
 
 /**
  * Production Android VpnService bridging Android TUN -> Xray Core SOCKS5 (127.0.0.1:10808)
@@ -166,6 +166,7 @@ class PaoVpnService : VpnService() {
                 reconnectJob = null
 
                 activeNode = node
+                VpnRuntimeState.setActiveServerId(node.id)
                 activeBypassLan = bypassLan
                 activeMuxEnabled = muxEnabled
                 activeWakeLockEnabled = wakeLockEnabled
@@ -450,15 +451,6 @@ class PaoVpnService : VpnService() {
         }
     }
 
-    private data class ConnectivityCheckResult(
-        val ok: Boolean,
-        val statusCode: Int,
-        val bytesReceived: Int,
-        val latencyMs: Int,
-        val endpoint: String,
-        val error: String? = null
-    )
-
     private fun runManualLatencyTest() {
         if (VpnRuntimeState.tunnelState.value != TunnelState.CONNECTED) return
         if (latencyTestJob?.isActive == true) return
@@ -499,220 +491,17 @@ class PaoVpnService : VpnService() {
         }
     }
 
-    /**
-     * Performs a real HTTP/HTTPS GET /generate_204 routed through the active local SOCKS5 proxy
-     * using remote hostname resolution (ATYP=0x03) and a protected TCP socket to prevent loops.
-     * Succeeds ONLY when HTTP 204 or 200 is returned with > 0 raw response bytes received.
-     */
     private fun verifyHttp204ThroughSocks(
         socksHost: String,
         socksPort: Int,
         totalTimeoutMs: Long = CONNECTIVITY_TIMEOUT_MS
-    ): ConnectivityCheckResult {
-        val deadlineMs = System.currentTimeMillis() + totalTimeoutMs
-        val targets = listOf(
-            Triple("cp.cloudflare.com", 80, false),
-            Triple("www.gstatic.com", 443, true)
+    ): RealLatencyTester.ConnectivityCheckResult =
+        RealLatencyTester.verifyHttp204ThroughSocks(
+            socksHost = socksHost,
+            socksPort = socksPort,
+            totalTimeoutMs = totalTimeoutMs,
+            protectSocket = { protect(it) }
         )
-        var lastResult = ConnectivityCheckResult(
-            ok = false,
-            statusCode = 0,
-            bytesReceived = 0,
-            latencyMs = 0,
-            endpoint = "cp.cloudflare.com",
-            error = "No response"
-        )
-
-        for ((host, port, useTls) in targets) {
-            val remainingMs = (deadlineMs - System.currentTimeMillis()).toInt()
-            if (remainingMs < 700) {
-                if (lastResult.error == null) {
-                    lastResult = lastResult.copy(error = "Timed out after ${totalTimeoutMs}ms")
-                }
-                break
-            }
-            val result = probeSingleHttp204(
-                socksHost = socksHost,
-                socksPort = socksPort,
-                targetHost = host,
-                targetPort = port,
-                useTls = useTls,
-                timeoutMs = remainingMs
-            )
-            if (result.ok) return result
-            lastResult = result
-        }
-        return lastResult
-    }
-
-    private fun probeSingleHttp204(
-        socksHost: String,
-        socksPort: Int,
-        targetHost: String,
-        targetPort: Int,
-        useTls: Boolean,
-        timeoutMs: Int
-    ): ConnectivityCheckResult {
-        val scheme = if (useTls) "https" else "http"
-        val endpoint = "$scheme://$targetHost/generate_204"
-        val startNs = System.nanoTime()
-        var rawSocket: Socket? = null
-        var activeSocket: Socket? = null
-        try {
-            val sock = Socket()
-            rawSocket = sock
-            protect(sock)
-            val connectTimeout = timeoutMs.coerceIn(500, 3500)
-            sock.soTimeout = timeoutMs.coerceIn(500, 6500)
-            sock.connect(InetSocketAddress(socksHost, socksPort), connectTimeout)
-
-            val out = sock.getOutputStream()
-            val inp = sock.getInputStream()
-
-            // RFC 1928 SOCKS5 no-auth greeting
-            out.write(byteArrayOf(0x05, 0x01, 0x00))
-            out.flush()
-            val greeting = ByteArray(2)
-            readFully(inp, greeting)
-            if (greeting[0].toInt() != 0x05 || greeting[1].toInt() != 0x00) {
-                return ConnectivityCheckResult(false, 0, 0, 0, endpoint, "SOCKS5 handshake rejected")
-            }
-
-            // RFC 1928 CONNECT using remote domain resolution (ATYP=0x03)
-            val hostBytes = targetHost.toByteArray(Charsets.US_ASCII)
-            val req = ByteArray(4 + 1 + hostBytes.size + 2)
-            req[0] = 0x05
-            req[1] = 0x01 // CONNECT
-            req[2] = 0x00
-            req[3] = 0x03 // DOMAINNAME
-            req[4] = hostBytes.size.toByte()
-            System.arraycopy(hostBytes, 0, req, 5, hostBytes.size)
-            req[5 + hostBytes.size] = ((targetPort shr 8) and 0xFF).toByte()
-            req[6 + hostBytes.size] = (targetPort and 0xFF).toByte()
-            out.write(req)
-            out.flush()
-
-            val replyHead = ByteArray(4)
-            readFully(inp, replyHead)
-            if (replyHead[0].toInt() != 0x05 || replyHead[1].toInt() != 0x00) {
-                return ConnectivityCheckResult(
-                    false,
-                    0,
-                    0,
-                    0,
-                    endpoint,
-                    "SOCKS5 CONNECT failed (rep=${replyHead[1].toInt() and 0xFF})"
-                )
-            }
-            // Drain bound address in SOCKS5 reply
-            val skipLen = when (replyHead[3].toInt() and 0xFF) {
-                0x01 -> 4
-                0x04 -> 16
-                0x03 -> {
-                    val l = inp.read()
-                    if (l < 0) return ConnectivityCheckResult(false, 0, 0, 0, endpoint, "EOF reading BND.ADDR")
-                    l
-                }
-                else -> 0
-            }
-            if (skipLen > 0) {
-                readFully(inp, ByteArray(skipLen))
-            }
-            readFully(inp, ByteArray(2)) // BND.PORT
-
-            val elapsedSoFarMs = ((System.nanoTime() - startNs) / 1_000_000L).toInt()
-            val remainingReadMs = (timeoutMs - elapsedSoFarMs).coerceAtLeast(500)
-            sock.soTimeout = remainingReadMs
-
-            val httpSocket = if (useTls) {
-                val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
-                sslFactory.createSocket(sock, targetHost, targetPort, true).also {
-                    it.soTimeout = remainingReadMs
-                }
-            } else {
-                sock
-            }
-            activeSocket = httpSocket
-
-            val httpReq = "GET /generate_204 HTTP/1.1\r\n" +
-                "Host: $targetHost\r\n" +
-                "User-Agent: PAO-V2Ray/1.0\r\n" +
-                "Connection: close\r\n\r\n"
-            val httpOut = httpSocket.getOutputStream()
-            val httpInp = httpSocket.getInputStream()
-            val reqStartNs = System.nanoTime()
-            httpOut.write(httpReq.toByteArray(Charsets.US_ASCII))
-            httpOut.flush()
-
-            val buffer = ByteArray(1024)
-            var totalBytes = 0
-            val headerBuilder = StringBuilder()
-            while (totalBytes < 4096) {
-                val read = httpInp.read(buffer)
-                if (read <= 0) break
-                totalBytes += read
-                if (headerBuilder.length < 512) {
-                    headerBuilder.append(String(buffer, 0, read, Charsets.ISO_8859_1))
-                }
-                if (headerBuilder.contains("\r\n\r\n") || headerBuilder.contains("\n\n")) {
-                    break
-                }
-            }
-
-            val latencyMs = (((System.nanoTime() - reqStartNs) / 1_000_000L).toInt()).coerceAtLeast(1)
-            if (totalBytes <= 0) {
-                return ConnectivityCheckResult(false, 0, 0, latencyMs, endpoint, "0 bytes received")
-            }
-            val statusLine = headerBuilder.toString().lineSequence().firstOrNull().orEmpty()
-            val statusCode = Regex("^HTTP/\\d\\.\\d\\s+(\\d{3})")
-                .find(statusLine)
-                ?.groupValues
-                ?.getOrNull(1)
-                ?.toIntOrNull() ?: 0
-            val ok = (statusCode == 204 || statusCode == 200) && totalBytes > 0
-            return ConnectivityCheckResult(
-                ok = ok,
-                statusCode = statusCode,
-                bytesReceived = totalBytes,
-                latencyMs = latencyMs,
-                endpoint = endpoint,
-                error = if (ok) null else "Unexpected response ($statusCode, ${totalBytes}B)"
-            )
-        } catch (t: Throwable) {
-            return ConnectivityCheckResult(
-                ok = false,
-                statusCode = 0,
-                bytesReceived = 0,
-                latencyMs = 0,
-                endpoint = endpoint,
-                error = buildThrowableSummary(t)
-            )
-        } finally {
-            try {
-                activeSocket?.close()
-            } catch (_: Throwable) {
-                // Ignore
-            }
-            try {
-                if (rawSocket !== activeSocket) {
-                    rawSocket?.close()
-                }
-            } catch (_: Throwable) {
-                // Ignore
-            }
-        }
-    }
-
-    private fun readFully(inp: java.io.InputStream, dest: ByteArray) {
-        var offset = 0
-        while (offset < dest.size) {
-            val n = inp.read(dest, offset, dest.size - offset)
-            if (n < 0) {
-                throw java.io.EOFException("Unexpected EOF from SOCKS5 proxy")
-            }
-            offset += n
-        }
-    }
 
     private fun scheduleAutoReconnect(reason: String) {
         if (userRequestedStop || !activeAutoReconnectEnabled) return
@@ -826,33 +615,8 @@ class PaoVpnService : VpnService() {
     }
 
     private fun configureXrayAllowInsecureEnv() {
-        try {
-            Os.setenv("XRAY_VLESS_ALLOW_INSECURE", "true", true)
-            Os.setenv("XRAY_VLESS_ALLOWINSECURE", "true", true)
-            Os.setenv("xray.vless.allowInsecure", "true", true)
-            Os.setenv("xray.vless.allow_insecure", "1", true)
-        } catch (t: Throwable) {
-            VpnRuntimeState.appendLog("WARN", "Os.setenv warning: ${t.message}")
-        }
-
-        try {
-            System.setProperty("xray.vless.allowInsecure", "true")
-            System.setProperty("XRAY_VLESS_ALLOW_INSECURE", "true")
-        } catch (t: Throwable) {
-            VpnRuntimeState.appendLog("WARN", "System.setProperty warning: ${t.message}")
-        }
-
-        try {
-            val envSetter = Libv2ray::class.java.methods.firstOrNull { method ->
-                (method.name == "setEnv" || method.name == "setEnvVariable") &&
-                    method.parameterTypes.size == 2 &&
-                    method.parameterTypes[0] == String::class.java &&
-                    method.parameterTypes[1] == String::class.java
-            }
-            envSetter?.invoke(null, "XRAY_VLESS_ALLOW_INSECURE", "true")
-            envSetter?.invoke(null, "xray.vless.allowInsecure", "true")
-        } catch (_: Throwable) {
-            // Optional helper depending on Libv2ray build
+        RealLatencyTester.configureXrayAllowInsecureEnv { msg ->
+            VpnRuntimeState.appendLog("WARN", msg)
         }
     }
 

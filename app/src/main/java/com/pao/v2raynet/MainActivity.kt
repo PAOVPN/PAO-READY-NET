@@ -251,6 +251,7 @@ fun PaoV2RayApp() {
     val isTestingLatency by VpnRuntimeState.isTestingLatency.collectAsState()
     val connectionError by VpnRuntimeState.connectionError.collectAsState()
     val connectedSinceMs by VpnRuntimeState.connectedSinceMs.collectAsState()
+    val activeServerId by VpnRuntimeState.activeServerId.collectAsState()
     val logs by VpnRuntimeState.logs.collectAsState()
 
     var servers by remember { mutableStateOf(initialBundle.servers) }
@@ -384,17 +385,29 @@ fun PaoV2RayApp() {
         }
     }
 
+    val effectiveActiveNodeId =
+        if (tunnelState == TunnelState.CONNECTED) {
+            activeServerId ?: selectedServer?.id
+        } else {
+            null
+        }
+
     // Keep the selected server card and list row strictly synced when connected and verified
-    LaunchedEffect(verifiedLatencyMs, tunnelState, selectedServer?.id) {
-        val selId = selectedServer?.id
-        if (tunnelState == TunnelState.CONNECTED && verifiedLatencyMs > 0 && selId != null) {
-            pingResults = pingResults.toMutableMap().apply { put(selId, verifiedLatencyMs) }
-            measuredLatencyMs = verifiedLatencyMs
+    LaunchedEffect(verifiedLatencyMs, tunnelState, effectiveActiveNodeId) {
+        if (tunnelState == TunnelState.CONNECTED && verifiedLatencyMs > 0 && effectiveActiveNodeId != null) {
+            pingResults = pingResults.toMutableMap().apply { put(effectiveActiveNodeId, verifiedLatencyMs) }
+            if (selectedServer?.id == effectiveActiveNodeId) {
+                measuredLatencyMs = verifiedLatencyMs
+            }
         }
     }
 
     val displayedLatencyMs =
-        if (tunnelState == TunnelState.CONNECTED && verifiedLatencyMs > 0) {
+        if (tunnelState == TunnelState.CONNECTED &&
+            verifiedLatencyMs > 0 &&
+            selectedServer?.id != null &&
+            selectedServer?.id == effectiveActiveNodeId
+        ) {
             verifiedLatencyMs
         } else {
             selectedServer?.id?.let { pingResults[it] } ?: 0
@@ -537,22 +550,43 @@ fun PaoV2RayApp() {
         if (list.isEmpty() || isPingingAll) return
         scope.launch {
             isPingingAll = true
-            // Clear stale values so every server gets a fresh real protocol check
-            pingResults = emptyMap()
-            measuredLatencyMs = 0
+            val liveConnectedId = effectiveActiveNodeId
+            val liveConnectedMs = if (tunnelState == TunnelState.CONNECTED) verifiedLatencyMs else 0
+
+            // Preserve the active connected server's live latency while clearing stale values
+            val updated = java.util.concurrent.ConcurrentHashMap<String, Int>()
+            if (liveConnectedId != null && liveConnectedMs > 0) {
+                updated[liveConnectedId] = liveConnectedMs
+            }
+            pingResults = updated.toMap()
+            if (selectedServer?.id != liveConnectedId) {
+                measuredLatencyMs = 0
+            } else if (liveConnectedMs > 0) {
+                measuredLatencyMs = liveConnectedMs
+            }
+
             try {
-                // Separate Xray-based nodes (serialized inside RealLatencyTester via mutex)
-                // from independent SSH / SlowDNS / ZiVPN nodes so checks finish swiftly.
-                val updated = java.util.concurrent.ConcurrentHashMap<String, Int>()
+                val concurrencyGate = kotlinx.coroutines.sync.Semaphore(2)
                 coroutineScope {
                     list.map { node ->
                         async {
-                            val ms = RealLatencyTester.measureRealLatencyMs(context, node)
+                            val isActiveNode = liveConnectedId != null && node.id == liveConnectedId
+                            val ms = if (isActiveNode) {
+                                // Reuse the exact live SOCKS5 HTTP 204 probe powering the bottom LATENCY card
+                                RealLatencyTester.measureRealLatencyMs(context, node)
+                            } else {
+                                concurrencyGate.acquire()
+                                try {
+                                    RealLatencyTester.measureRealLatencyMs(context, node)
+                                } finally {
+                                    concurrencyGate.release()
+                                }
+                            }
                             updated[node.id] = ms
                             val snapshot = updated.toMap()
                             pingResults = snapshot
                             val selId = selectedServer?.id
-                            if (selId == node.id && tunnelState == TunnelState.DISCONNECTED) {
+                            if (selId == node.id) {
                                 measuredLatencyMs = ms
                             }
                             node.id to ms
@@ -562,8 +596,10 @@ fun PaoV2RayApp() {
                 val finalMap = updated.toMap()
                 pingResults = finalMap
                 selectedServer?.id?.let { selId ->
-                    if (tunnelState == TunnelState.DISCONNECTED) {
-                        measuredLatencyMs = finalMap[selId] ?: 0
+                    measuredLatencyMs = if (selId == liveConnectedId && verifiedLatencyMs > 0) {
+                        verifiedLatencyMs
+                    } else {
+                        finalMap[selId] ?: 0
                     }
                 }
                 val reachable = finalMap.values.count { it > 0 }
@@ -812,6 +848,8 @@ fun PaoV2RayApp() {
                     lastSyncedLabel = lastSyncedLabel,
                     latencyMs = displayedLatencyMs,
                     pingResults = pingResults,
+                    activeConnectedId = effectiveActiveNodeId,
+                    verifiedLatencyMs = verifiedLatencyMs,
                     isPingingAll = isPingingAll,
                     onPingAll = { pingAllServers() },
                     isAdminMode = isAdminMode,
@@ -1679,8 +1717,13 @@ private fun latencyColor(ms: Int): Color = when {
 private fun formatLatencyStatus(
     nodeId: String,
     pingResults: Map<String, Int>,
-    isPingingAll: Boolean
+    isPingingAll: Boolean,
+    activeConnectedId: String? = null,
+    verifiedLatencyMs: Int = 0
 ): Pair<String, Color> {
+    if (activeConnectedId != null && nodeId == activeConnectedId && verifiedLatencyMs > 0) {
+        return "$verifiedLatencyMs ms" to latencyColor(verifiedLatencyMs)
+    }
     if (!pingResults.containsKey(nodeId)) {
         return if (isPingingAll) "..." to CyanBadge else "--" to TextMuted
     }
@@ -1878,6 +1921,8 @@ fun ServerNodeSelectorSection(
     lastSyncedLabel: String,
     latencyMs: Int,
     pingResults: Map<String, Int>,
+    activeConnectedId: String?,
+    verifiedLatencyMs: Int,
     isPingingAll: Boolean,
     onPingAll: () -> Unit,
     isAdminMode: Boolean,
@@ -2040,7 +2085,9 @@ fun ServerNodeSelectorSection(
                     val (selPingLabel, selPingColor) = formatLatencyStatus(
                         nodeId = selectedServer.id,
                         pingResults = pingResults,
-                        isPingingAll = isPingingAll
+                        isPingingAll = isPingingAll,
+                        activeConnectedId = activeConnectedId,
+                        verifiedLatencyMs = verifiedLatencyMs
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Box(
@@ -2262,7 +2309,9 @@ fun ServerNodeSelectorSection(
                                         val (nodePingText, nodePingColor) = formatLatencyStatus(
                                             nodeId = node.id,
                                             pingResults = pingResults,
-                                            isPingingAll = isPingingAll
+                                            isPingingAll = isPingingAll,
+                                            activeConnectedId = activeConnectedId,
+                                            verifiedLatencyMs = verifiedLatencyMs
                                         )
 
                                         Column(horizontalAlignment = Alignment.End) {

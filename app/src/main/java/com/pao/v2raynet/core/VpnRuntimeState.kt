@@ -53,6 +53,9 @@ object VpnRuntimeState {
     private val _connectedSinceMs = MutableStateFlow(0L)
     val connectedSinceMs: StateFlow<Long> = _connectedSinceMs.asStateFlow()
 
+    private val _activeServerId = MutableStateFlow<String?>(null)
+    val activeServerId: StateFlow<String?> = _activeServerId.asStateFlow()
+
     private val _logs = MutableStateFlow(
         listOf(
             LogEntry(now(), "INFO", "PAO READY NET Engine ready • Waiting for connection")
@@ -68,6 +71,7 @@ object VpnRuntimeState {
                 _verifiedLatencyMs.value = 0
                 _isTestingLatency.value = false
                 _connectedSinceMs.value = 0L
+                _activeServerId.value = null
             }
             TunnelState.VERIFYING -> {
                 _connectionError.value = null
@@ -96,6 +100,10 @@ object VpnRuntimeState {
 
     fun clearConnectionError() {
         _connectionError.value = null
+    }
+
+    fun setActiveServerId(serverId: String?) {
+        _activeServerId.value = serverId
     }
 
     fun resetTraffic() {

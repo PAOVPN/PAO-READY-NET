@@ -1,5 +1,6 @@
 package com.pao.v2raynet.core
 
+import android.net.Network
 import android.net.VpnService
 import com.jcraft.jsch.SocketFactory
 import java.io.ByteArrayOutputStream
@@ -39,7 +40,8 @@ class PayloadSocketFactory(
     private val sniHost: String?,
     private val useTls: Boolean,
     private val handshakeTimeoutMs: Int = HANDSHAKE_TIMEOUT_MS,
-    private val verboseLogging: Boolean = true
+    private val verboseLogging: Boolean = true,
+    private val bindNetwork: Network? = null
 ) : SocketFactory {
 
     private val socketInputStreams =
@@ -65,7 +67,14 @@ class PayloadSocketFactory(
         }
 
         val tcpSocket = Socket()
-        vpnService?.protect(tcpSocket)
+        if (vpnService != null) {
+            vpnService.protect(tcpSocket)
+        } else if (bindNetwork != null) {
+            try {
+                bindNetwork.bindSocket(tcpSocket)
+            } catch (_: Throwable) {
+            }
+        }
         tcpSocket.tcpNoDelay = true
         tcpSocket.keepAlive = true
         tcpSocket.soTimeout = handshakeTimeoutMs
