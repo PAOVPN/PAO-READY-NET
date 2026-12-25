@@ -780,7 +780,7 @@ object VpnRuntimeState {
 
     private val _logs = MutableStateFlow(
         listOf(
-            LogEntry(now(), "INFO", "PAO V2Ray NET Engine ready • Waiting for connection")
+            LogEntry(now(), "INFO", "PAO READY NET Engine ready • Waiting for connection")
         )
     )
     val logs: StateFlow<List<LogEntry>> = _logs.asStateFlow()
@@ -4348,7 +4348,7 @@ class PaoVpnService : VpnService() {
                 val securityAudit = SecurityGuard.audit(this)
                 if (securityAudit.isVpnBlocked) {
                     startForegroundCompat(
-                        buildNotification("PAO V2Ray NET", "Security", "Connection Blocked")
+                        buildNotification("PAO READY NET", "Security", "Connection Blocked")
                     )
                     VpnRuntimeState.appendLog(
                         "WARN",
@@ -4374,7 +4374,7 @@ class PaoVpnService : VpnService() {
                 if (node == null || (node.host.isBlank() && node.nameserver.isNullOrBlank())) {
                     // Always satisfy startForeground contract before stopping on API 26+/34+
                     startForegroundCompat(
-                        buildNotification("PAO V2Ray NET", "VPN", "Stopping...")
+                        buildNotification("PAO READY NET", "VPN", "Stopping...")
                     )
                     VpnRuntimeState.appendLog("WARN", "Cannot start VPN: no valid server selected")
                     stopForegroundCompat()
@@ -5122,7 +5122,7 @@ class PaoVpnService : VpnService() {
         excludeServerIp: String? = null
     ): ParcelFileDescriptor? {
         val builder = Builder()
-            .setSession("PAO V2Ray NET")
+            .setSession("PAO READY NET")
             .setMtu(1500)
             .addAddress("10.0.0.2", 24)
             .addDnsServer("8.8.8.8")
@@ -5486,7 +5486,7 @@ class PaoVpnService : VpnService() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                "PAO V2Ray NET Tunnel",
+                "PAO READY NET Tunnel",
                 NotificationManager.IMPORTANCE_LOW
             )
             getSystemService(NotificationManager::class.java)?.createNotificationChannel(channel)
@@ -5500,7 +5500,7 @@ class PaoVpnService : VpnService() {
         )
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("PAO V2Ray NET • $status")
+            .setContentTitle("PAO READY NET • $status")
             .setContentText("$serverName ($protocol)")
             .setSmallIcon(R.drawable.ic_vpn_notification)
             .setContentIntent(launchIntent)
@@ -9292,7 +9292,7 @@ fun TopHeaderBar(
             Column(modifier = Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        text = "PAO V2Ray NET",
+                        text = "PAO READY NET",
                         color = TextPrimary,
                         fontSize = 16.sp,
                         fontWeight = FontWeight.ExtraBold,
@@ -10577,7 +10577,7 @@ fun OnlineUpdateDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "Syncs all servers from the official PAO V2Ray NET GitHub feed while preserving your custom imported configs.",
+                    text = "Syncs all servers from the official PAO READY NET GitHub feed while preserving your custom imported configs.",
                     fontSize = 12.sp
                 )
                 if (isUpdating) {
@@ -13093,7 +13093,7 @@ fun SecurityExecutionLockoutScreen(
                     Spacer(modifier = Modifier.height(8.dp))
 
                     Text(
-                        text = "PAO V2Ray NET cannot run in a rooted, instrumented, or tampered environment to protect server endpoints and encrypted VIP configs.",
+                        text = "PAO READY NET cannot run in a rooted, instrumented, or tampered environment to protect server endpoints and encrypted VIP configs.",
                         color = TextSecondary,
                         fontSize = 12.5.sp,
                         lineHeight = 18.sp,
@@ -13406,7 +13406,7 @@ export const ANDROID_MANIFEST_XML = `<?xml version="1.0" encoding="utf-8"?>
 
 export const STRINGS_XML = `<?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">PAO V2Ray NET</string>
+    <string name="app_name">PAO READY NET</string>
 </resources>
 `;
 
@@ -13508,7 +13508,7 @@ zipStoreBase=GRADLE_USER_HOME
 zipStorePath=wrapper/dists
 `;
 
-export const GITHUB_WORKFLOW_YML = `name: Build PAO V2Ray NET Debug APK
+export const GITHUB_WORKFLOW_YML = `name: Build PAO READY NET Debug APK
 
 on:
   push:

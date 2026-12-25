@@ -40,7 +40,7 @@ export default function App() {
             href="#top"
             className="text-base font-bold tracking-tight text-slate-50 whitespace-nowrap shrink-0"
           >
-            PAO V2Ray NET
+            PAO READY NET
           </a>
 
           <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-400">

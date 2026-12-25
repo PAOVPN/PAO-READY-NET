@@ -125,7 +125,7 @@ class PaoVpnService : VpnService() {
                 val securityAudit = SecurityGuard.audit(this)
                 if (securityAudit.isVpnBlocked) {
                     startForegroundCompat(
-                        buildNotification("PAO V2Ray NET", "Security", "Connection Blocked")
+                        buildNotification("PAO READY NET", "Security", "Connection Blocked")
                     )
                     VpnRuntimeState.appendLog(
                         "WARN",
@@ -151,7 +151,7 @@ class PaoVpnService : VpnService() {
                 if (node == null || (node.host.isBlank() && node.nameserver.isNullOrBlank())) {
                     // Always satisfy startForeground contract before stopping on API 26+/34+
                     startForegroundCompat(
-                        buildNotification("PAO V2Ray NET", "VPN", "Stopping...")
+                        buildNotification("PAO READY NET", "VPN", "Stopping...")
                     )
                     VpnRuntimeState.appendLog("WARN", "Cannot start VPN: no valid server selected")
                     stopForegroundCompat()
@@ -899,7 +899,7 @@ class PaoVpnService : VpnService() {
         excludeServerIp: String? = null
     ): ParcelFileDescriptor? {
         val builder = Builder()
-            .setSession("PAO V2Ray NET")
+            .setSession("PAO READY NET")
             .setMtu(1500)
             .addAddress("10.0.0.2", 24)
             .addDnsServer("8.8.8.8")
@@ -1263,7 +1263,7 @@ class PaoVpnService : VpnService() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                "PAO V2Ray NET Tunnel",
+                "PAO READY NET Tunnel",
                 NotificationManager.IMPORTANCE_LOW
             )
             getSystemService(NotificationManager::class.java)?.createNotificationChannel(channel)
@@ -1277,7 +1277,7 @@ class PaoVpnService : VpnService() {
         )
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("PAO V2Ray NET • $status")
+            .setContentTitle("PAO READY NET • $status")
             .setContentText("$serverName ($protocol)")
             .setSmallIcon(R.drawable.ic_vpn_notification)
             .setContentIntent(launchIntent)

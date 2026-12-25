@@ -1,4 +1,4 @@
-name: Build PAO V2Ray NET Debug APK
+name: Build PAO READY NET Debug APK
 
 on:
   push:

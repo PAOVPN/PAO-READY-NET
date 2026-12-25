@@ -1498,7 +1498,7 @@ fun TopHeaderBar(
             Column(modifier = Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        text = "PAO V2Ray NET",
+                        text = "PAO READY NET",
                         color = TextPrimary,
                         fontSize = 16.sp,
                         fontWeight = FontWeight.ExtraBold,
@@ -2783,7 +2783,7 @@ fun OnlineUpdateDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "Syncs all servers from the official PAO V2Ray NET GitHub feed while preserving your custom imported configs.",
+                    text = "Syncs all servers from the official PAO READY NET GitHub feed while preserving your custom imported configs.",
                     fontSize = 12.sp
                 )
                 if (isUpdating) {
@@ -5299,7 +5299,7 @@ fun SecurityExecutionLockoutScreen(
                     Spacer(modifier = Modifier.height(8.dp))
 
                     Text(
-                        text = "PAO V2Ray NET cannot run in a rooted, instrumented, or tampered environment to protect server endpoints and encrypted VIP configs.",
+                        text = "PAO READY NET cannot run in a rooted, instrumented, or tampered environment to protect server endpoints and encrypted VIP configs.",
                         color = TextSecondary,
                         fontSize = 12.5.sp,
                         lineHeight = 18.sp,

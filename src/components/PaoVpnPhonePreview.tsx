@@ -1487,7 +1487,7 @@ export function PaoVpnPhonePreview() {
         <span className="font-mono text-[10px]">5G · 94%</span>
       </div>
 
-      {/* 1. Clean Top Header (Left Drawer, PAO V2Ray NET, Right Update Servers Pill) */}
+      {/* 1. Clean Top Header (Left Drawer, PAO READY NET, Right Update Servers Pill) */}
       <header className="relative px-3.5 py-2.5 flex items-center justify-between gap-2 bg-[#0B1015] shrink-0 z-20">
         <div className="flex items-center gap-2 min-w-0">
           <button
@@ -1503,7 +1503,7 @@ export function PaoVpnPhonePreview() {
           <div className="min-w-0">
             <div className="flex items-center gap-1.5">
               <h1 className="text-[15px] font-extrabold text-slate-50 tracking-tight truncate">
-                PAO V2Ray NET
+                PAO READY NET
               </h1>
               {isAdminMode && (
                 <span className="px-1.5 py-0.5 rounded-[5px] bg-[#FFB300]/20 border border-[#FFB300]/70 text-[#FFB300] text-[8px] font-extrabold tracking-wider shrink-0">
@@ -2754,7 +2754,7 @@ export function PaoVpnPhonePreview() {
               <>
                 <h3 className="text-sm font-bold text-slate-50">Online Server Update</h3>
                 <p className="text-xs text-slate-400 mt-1 leading-relaxed">
-                  Syncs all servers from the official PAO V2Ray NET GitHub feed while preserving your custom imported configs.
+                  Syncs all servers from the official PAO READY NET GitHub feed while preserving your custom imported configs.
                 </p>
 
                 <div className="mt-3 min-h-[24px] flex items-center gap-2 text-xs font-mono">

@@ -55,7 +55,7 @@ object VpnRuntimeState {
 
     private val _logs = MutableStateFlow(
         listOf(
-            LogEntry(now(), "INFO", "PAO V2Ray NET Engine ready • Waiting for connection")
+            LogEntry(now(), "INFO", "PAO READY NET Engine ready • Waiting for connection")
         )
     )
     val logs: StateFlow<List<LogEntry>> = _logs.asStateFlow()
