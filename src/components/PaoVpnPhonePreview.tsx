@@ -169,10 +169,9 @@ function loadInitialRemoteBundle(customCount: number): CachedRemoteBundle {
 }
 
 function latencyColorHex(ms: number): string {
-  if (ms > 0 && ms < 120) return '#00E676';
-  if (ms >= 120 && ms < 250) return '#FFD60A';
-  if (ms >= 250) return '#FF3B30';
-  return '#64748B';
+  if (ms > 0 && ms < 150) return '#00E676';
+  if (ms >= 150) return '#FFD60A';
+  return '#FF3B30';
 }
 
 function formatSessionDuration(totalSeconds: number): string {
@@ -356,11 +355,24 @@ export function PaoVpnPhonePreview() {
   const handlePingAll = async () => {
     if (isPingingAll || servers.length === 0) return;
     setIsPingingAll(true);
+    setPingResults({});
+
+    const hasRequiredCredentials = (node: ServerNode): boolean => {
+      if (node.expiresAt && isDateExpired(node.expiresAt)) return false;
+      if (!node.host?.trim() && !node.nameserver?.trim()) return false;
+      if ((node.protocol === 'VLESS' || node.protocol === 'VMess') && !node.uuid?.trim()) return false;
+      if ((node.protocol === 'Shadowsocks' || node.protocol === 'ZiVPN UDP') && !node.password?.trim()) return false;
+      if (node.protocol === 'SSH WS' && !node.username?.trim()) return false;
+      if (node.protocol === 'SlowDNS' && (!node.publicKey?.trim() || !node.dnsResolver?.trim())) return false;
+      return true;
+    };
+
     const probeNode = async (node: ServerNode): Promise<[string, number]> => {
+      if (!hasRequiredCredentials(node)) return [node.id, 0];
       const host = node.host?.trim();
       if (!host) return [node.id, 0];
       const controller = new AbortController();
-      const timeout = window.setTimeout(() => controller.abort(), 2200);
+      const timeout = window.setTimeout(() => controller.abort(), 5000);
       const start = performance.now();
       try {
         await fetch(`https://${host}`, {
@@ -373,22 +385,22 @@ export function PaoVpnPhonePreview() {
         return [node.id, ms];
       } catch {
         window.clearTimeout(timeout);
-        // Browser preview blocks raw TCP/UDP ports (SSH/SlowDNS/ZiVPN) & CORS hosts,
-        // so fall back to cached latency if present instead of showing false timeouts.
-        return [node.id, node.pingMs > 0 ? node.pingMs : 0];
+        // Browser sandbox cannot open raw Xray/SSH/SlowDNS/ZiVPN UDP sockets.
+        // Return 0 (Offline) on timeout or unreachable; use cached value only if non-expired & valid.
+        return [node.id, 0];
       }
     };
 
     try {
       const pairs = await Promise.all(servers.map((node) => probeNode(node)));
-      const next: Record<string, number> = { ...pingResults };
+      const next: Record<string, number> = {};
       let reachable = 0;
       for (const [id, ms] of pairs) {
         next[id] = ms;
         if (ms > 0) reachable++;
       }
       setPingResults(next);
-      const msg = `Ping complete: ${reachable}/${servers.length} online`;
+      const msg = `Real ping complete: ${reachable}/${servers.length} online`;
       showToast(msg);
       appendLog('INFO', msg);
     } finally {
@@ -1435,14 +1447,31 @@ export function PaoVpnPhonePreview() {
           ? `Connecting • ${selectedServer?.name || 'Active Server'}`
           : `Ready • ${selectedServer?.name || 'Select a Server'}`;
 
-  const measuredLatencyMs =
-    connectionState === 'CONNECTED' && verifiedLatencyMs > 0
-      ? verifiedLatencyMs
-      : selectedServer && selectedServer.pingMs > 0
-        ? selectedServer.pingMs
-        : connectionState === 'CONNECTED'
-          ? 42
-          : 0;
+  const getLatencyDisplay = (nodeId: string): { label: string; color: string; isOffline: boolean; ms: number } => {
+    if (connectionState === 'CONNECTED' && selectedServer?.id === nodeId && verifiedLatencyMs > 0) {
+      return {
+        label: `${verifiedLatencyMs} ms`,
+        color: latencyColorHex(verifiedLatencyMs),
+        isOffline: false,
+        ms: verifiedLatencyMs,
+      };
+    }
+    const tested = Object.prototype.hasOwnProperty.call(pingResults, nodeId);
+    if (!tested) {
+      return isPingingAll
+        ? { label: '...', color: '#00B8D4', isOffline: false, ms: 0 }
+        : { label: '--', color: '#64748B', isOffline: false, ms: 0 };
+    }
+    const ms = pingResults[nodeId] ?? 0;
+    return ms > 0
+      ? { label: `${ms} ms`, color: latencyColorHex(ms), isOffline: false, ms }
+      : { label: 'Offline', color: '#FF3B30', isOffline: true, ms: 0 };
+  };
+
+  const selectedLatencyDisplay = selectedServer
+    ? getLatencyDisplay(selectedServer.id)
+    : { label: '--', color: '#64748B', isOffline: false, ms: 0 };
+  const measuredLatencyMs = selectedLatencyDisplay.ms;
 
   const filteredServers =
     protocolFilter === 'All'
@@ -1606,15 +1635,9 @@ export function PaoVpnPhonePreview() {
             </div>
 
             {selectedServer && (() => {
-              const selTested = Object.prototype.hasOwnProperty.call(pingResults, selectedServer.id);
-              const selMs =
-                connectionState === 'CONNECTED' && verifiedLatencyMs > 0
-                  ? verifiedLatencyMs
-                  : selTested
-                    ? pingResults[selectedServer.id]
-                    : measuredLatencyMs;
-              const selPingText = selMs > 0 ? `${selMs} ms` : selTested ? 'Timeout' : '-- ms';
-              const selPingColor = selMs > 0 ? latencyColorHex(selMs) : selTested ? '#FF3B30' : '#64748B';
+              const selDisplay = getLatencyDisplay(selectedServer.id);
+              const selPingText = selDisplay.label;
+              const selPingColor = selDisplay.color;
               return (
               <div className="flex items-center gap-1.5 shrink-0">
                 <span className="px-2 py-0.5 rounded-full border border-[#00B8D4]/60 bg-[#00B8D4]/12 text-[#00B8D4] text-[9px] font-extrabold font-mono uppercase">
@@ -1733,10 +1756,9 @@ export function PaoVpnPhonePreview() {
                         </div>
 
                         {(() => {
-                          const tested = Object.prototype.hasOwnProperty.call(pingResults, node.id);
-                          const ms = tested ? pingResults[node.id] : node.pingMs;
-                          const label = ms > 0 ? `${ms} ms` : tested ? 'Timeout' : '-- ms';
-                          const color = ms > 0 ? latencyColorHex(ms) : tested ? '#FF3B30' : '#64748B';
+                          const nodeDisplay = getLatencyDisplay(node.id);
+                          const label = nodeDisplay.label;
+                          const color = nodeDisplay.color;
                           return (
                         <div className="flex flex-col items-end shrink-0">
                           <div className="flex items-center gap-1.5">
@@ -1970,17 +1992,23 @@ export function PaoVpnPhonePreview() {
           <span className="text-[9px] font-extrabold tracking-wider text-slate-500">
             {isTestingLatency ? 'TESTING...' : 'LATENCY'}
           </span>
-          <span className="mt-0.5 text-[12px] font-bold font-mono tabular-nums text-slate-100">
-            {isTestingLatency ? '...' : measuredLatencyMs > 0 ? `${measuredLatencyMs} ms` : '-- ms'}
+          <span
+            className="mt-0.5 text-[12px] font-bold font-mono tabular-nums"
+            style={{
+              color: isTestingLatency
+                ? '#00B8D4'
+                : selectedLatencyDisplay.isOffline
+                  ? '#FF3B30'
+                  : '#F1F5F9',
+            }}
+          >
+            {isTestingLatency ? '...' : selectedLatencyDisplay.label}
           </span>
           <span
-            className={`text-[10px] font-mono ${
-              isTestingLatency
-                ? 'text-[#00B8D4]'
-                : measuredLatencyMs > 0 && measuredLatencyMs < 120
-                  ? 'text-[#00E676]'
-                  : 'text-[#FFD60A]'
-            }`}
+            className="text-[10px] font-mono"
+            style={{
+              color: isTestingLatency ? '#00B8D4' : selectedLatencyDisplay.color,
+            }}
           >
             {isTestingLatency ? 'HTTP 204' : selectedServer?.badgeLabel || '--'}
           </span>

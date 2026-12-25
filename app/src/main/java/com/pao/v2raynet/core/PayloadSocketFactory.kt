@@ -30,14 +30,16 @@ import javax.net.ssl.SSLSocketFactory
  *    and preserves subsequent SSH-2.0 banner bytes).
  */
 class PayloadSocketFactory(
-    private val vpnService: VpnService,
+    private val vpnService: VpnService?,
     private val sshHost: String,
     private val sshPort: Int,
     private val proxyHost: String?,
     private val proxyPort: Int?,
     private val rawPayload: String?,
     private val sniHost: String?,
-    private val useTls: Boolean
+    private val useTls: Boolean,
+    private val handshakeTimeoutMs: Int = HANDSHAKE_TIMEOUT_MS,
+    private val verboseLogging: Boolean = true
 ) : SocketFactory {
 
     private val socketInputStreams =
@@ -55,17 +57,19 @@ class PayloadSocketFactory(
             targetSshPort
         }
 
-        VpnRuntimeState.appendLog(
-            "CORE",
-            "Connecting SSH socket -> $connectHost:$connectPort (target=$targetSshHost:$targetSshPort, tls=$useTls)"
-        )
+        if (verboseLogging) {
+            VpnRuntimeState.appendLog(
+                "CORE",
+                "Connecting SSH socket -> $connectHost:$connectPort (target=$targetSshHost:$targetSshPort, tls=$useTls)"
+            )
+        }
 
         val tcpSocket = Socket()
-        vpnService.protect(tcpSocket)
+        vpnService?.protect(tcpSocket)
         tcpSocket.tcpNoDelay = true
         tcpSocket.keepAlive = true
-        tcpSocket.soTimeout = HANDSHAKE_TIMEOUT_MS
-        tcpSocket.connect(InetSocketAddress(connectHost, connectPort), HANDSHAKE_TIMEOUT_MS)
+        tcpSocket.soTimeout = handshakeTimeoutMs
+        tcpSocket.connect(InetSocketAddress(connectHost, connectPort), handshakeTimeoutMs)
 
         val effectiveSocket: Socket = if (useTls) {
             val sniName = sniHost?.trim()?.takeIf { it.isNotBlank() } ?: connectHost
@@ -85,9 +89,11 @@ class PayloadSocketFactory(
             } catch (_: Throwable) {
                 // Fallback if platform rejects SNIHostName
             }
-            sslSocket.soTimeout = HANDSHAKE_TIMEOUT_MS
+            sslSocket.soTimeout = handshakeTimeoutMs
             sslSocket.startHandshake()
-            VpnRuntimeState.appendLog("INFO", "TLS/SNI handshake complete (SNI=$sniName)")
+            if (verboseLogging) {
+                VpnRuntimeState.appendLog("INFO", "TLS/SNI handshake complete (SNI=$sniName)")
+            }
             sslSocket
         } else {
             tcpSocket
@@ -113,7 +119,9 @@ class PayloadSocketFactory(
                 sniHost = sniHost?.trim()?.takeIf { it.isNotBlank() } ?: targetSshHost
             )
         } else {
-            VpnRuntimeState.appendLog("INFO", "Direct SSH socket ready (no HTTP payload)")
+            if (verboseLogging) {
+                VpnRuntimeState.appendLog("INFO", "Direct SSH socket ready (no HTTP payload)")
+            }
         }
 
         // Clear handshake read timeout before passing stream to JSch session
@@ -140,10 +148,12 @@ class PayloadSocketFactory(
         val requestCount = countHttpRequests(expanded)
         val chunks = SPLIT_TAG_REGEX.split(expanded)
 
-        VpnRuntimeState.appendLog(
-            "INFO",
-            "Sending HTTP payload ($requestCount request${if (requestCount > 1) "s" else ""}, ${chunks.size} chunk${if (chunks.size > 1) "s" else ""})..."
-        )
+        if (verboseLogging) {
+            VpnRuntimeState.appendLog(
+                "INFO",
+                "Sending HTTP payload ($requestCount request${if (requestCount > 1) "s" else ""}, ${chunks.size} chunk${if (chunks.size > 1) "s" else ""})..."
+            )
+        }
 
         chunks.forEachIndexed { index, chunk ->
             if (chunk.isNotEmpty()) {
@@ -179,7 +189,9 @@ class PayloadSocketFactory(
             }
 
             val labelPrefix = if (requestCount > 1) "HTTP Response [$responseIndex]" else "HTTP Response"
-            VpnRuntimeState.appendLog("CORE", "$labelPrefix: $statusLine")
+            if (verboseLogging) {
+                VpnRuntimeState.appendLog("CORE", "$labelPrefix: $statusLine")
+            }
 
             val statusCode = parseHttpStatusCode(statusLine)
 

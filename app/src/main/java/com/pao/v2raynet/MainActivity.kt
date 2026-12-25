@@ -164,6 +164,7 @@ import com.google.gson.Gson
 import com.pao.v2raynet.core.CrashReporter
 import com.pao.v2raynet.core.DeviceIdManager
 import com.pao.v2raynet.core.LogEntry
+import com.pao.v2raynet.core.RealLatencyTester
 import com.pao.v2raynet.core.SecurityAuditReport
 import com.pao.v2raynet.core.SecurityGuard
 import com.pao.v2raynet.core.SlowDnsTunnelManager
@@ -379,8 +380,16 @@ fun PaoV2RayApp() {
         if (node == null) {
             measuredLatencyMs = 0
         } else if (tunnelState == TunnelState.DISCONNECTED) {
-            val measured = ServerRepository.measureServerLatencyMs(node)
-            measuredLatencyMs = if (measured > 0) measured else node.pingMs
+            measuredLatencyMs = pingResults[node.id] ?: 0
+        }
+    }
+
+    // Keep the selected server card and list row strictly synced when connected and verified
+    LaunchedEffect(verifiedLatencyMs, tunnelState, selectedServer?.id) {
+        val selId = selectedServer?.id
+        if (tunnelState == TunnelState.CONNECTED && verifiedLatencyMs > 0 && selId != null) {
+            pingResults = pingResults.toMutableMap().apply { put(selId, verifiedLatencyMs) }
+            measuredLatencyMs = verifiedLatencyMs
         }
     }
 
@@ -388,7 +397,7 @@ fun PaoV2RayApp() {
         if (tunnelState == TunnelState.CONNECTED && verifiedLatencyMs > 0) {
             verifiedLatencyMs
         } else {
-            measuredLatencyMs
+            selectedServer?.id?.let { pingResults[it] } ?: 0
         }
 
     LaunchedEffect(restoredCrash) {
@@ -508,11 +517,12 @@ fun PaoV2RayApp() {
             scope.launch {
                 VpnRuntimeState.setTestingLatency(true)
                 try {
-                    val measured = ServerRepository.measureServerLatencyMs(target)
-                    measuredLatencyMs = if (measured > 0) measured else target.pingMs
+                    val measured = RealLatencyTester.measureRealLatencyMs(context, target)
+                    pingResults = pingResults.toMutableMap().apply { put(target.id, measured) }
+                    measuredLatencyMs = measured
                     Toast.makeText(
                         context,
-                        if (measured > 0) "TCP ping: ${measured}ms" else "Server ping timed out",
+                        if (measured > 0) "Real HTTP 204 delay: ${measured}ms" else "Offline — failed real check",
                         Toast.LENGTH_SHORT
                     ).show()
                 } finally {
@@ -527,29 +537,37 @@ fun PaoV2RayApp() {
         if (list.isEmpty() || isPingingAll) return
         scope.launch {
             isPingingAll = true
+            // Clear stale values so every server gets a fresh real protocol check
+            pingResults = emptyMap()
+            measuredLatencyMs = 0
             try {
-                val results = coroutineScope {
+                // Separate Xray-based nodes (serialized inside RealLatencyTester via mutex)
+                // from independent SSH / SlowDNS / ZiVPN nodes so checks finish swiftly.
+                val updated = java.util.concurrent.ConcurrentHashMap<String, Int>()
+                coroutineScope {
                     list.map { node ->
                         async {
-                            val ms = ServerRepository.measureServerLatencyMs(node)
+                            val ms = RealLatencyTester.measureRealLatencyMs(context, node)
+                            updated[node.id] = ms
+                            val snapshot = updated.toMap()
+                            pingResults = snapshot
+                            val selId = selectedServer?.id
+                            if (selId == node.id && tunnelState == TunnelState.DISCONNECTED) {
+                                measuredLatencyMs = ms
+                            }
                             node.id to ms
                         }
                     }.awaitAll()
                 }
-                val updated = pingResults.toMutableMap()
-                var reachable = 0
-                results.forEach { (id, ms) ->
-                    updated[id] = ms
-                    if (ms > 0) reachable++
-                }
-                pingResults = updated
-                val selectedId = selectedServer?.id
-                if (selectedId != null && tunnelState == TunnelState.DISCONNECTED) {
-                    updated[selectedId]?.let { selMs ->
-                        if (selMs > 0) measuredLatencyMs = selMs
+                val finalMap = updated.toMap()
+                pingResults = finalMap
+                selectedServer?.id?.let { selId ->
+                    if (tunnelState == TunnelState.DISCONNECTED) {
+                        measuredLatencyMs = finalMap[selId] ?: 0
                     }
                 }
-                val summary = "Ping complete: $reachable/${list.size} online"
+                val reachable = finalMap.values.count { it > 0 }
+                val summary = "Real ping complete: $reachable/${list.size} online"
                 Toast.makeText(context, summary, Toast.LENGTH_SHORT).show()
                 VpnRuntimeState.appendLog("INFO", summary)
             } finally {
@@ -755,6 +773,8 @@ fun PaoV2RayApp() {
                     speedDownBps = traffic.speedDownBps,
                     totalDownBytes = traffic.totalDownBytes,
                     latencyMs = displayedLatencyMs,
+                    isOffline = tunnelState != TunnelState.CONNECTED &&
+                        selectedServer?.id?.let { pingResults.containsKey(it) && (pingResults[it] ?: 0) == 0 } == true,
                     isTestingLatency = isTestingLatency,
                     protocolBadge = selectedServer?.protocol?.shortBadge ?: "--",
                     onLatencyClick = { retestLatency() }
@@ -1651,10 +1671,25 @@ private fun CountryFlagBadge(
 }
 
 private fun latencyColor(ms: Int): Color = when {
-    ms in 1..119 -> NeonGreen
-    ms in 120..249 -> ConnectingYellow
-    ms >= 250 -> DisconnectedRed
-    else -> TextMuted
+    ms in 1..149 -> NeonGreen
+    ms >= 150 -> ConnectingYellow
+    else -> DisconnectedRed
+}
+
+private fun formatLatencyStatus(
+    nodeId: String,
+    pingResults: Map<String, Int>,
+    isPingingAll: Boolean
+): Pair<String, Color> {
+    if (!pingResults.containsKey(nodeId)) {
+        return if (isPingingAll) "..." to CyanBadge else "--" to TextMuted
+    }
+    val ms = pingResults[nodeId] ?: 0
+    return if (ms > 0) {
+        "$ms ms" to latencyColor(ms)
+    } else {
+        "Offline" to DisconnectedRed
+    }
 }
 
 private fun formatSessionDuration(totalSeconds: Long): String {
@@ -2002,18 +2037,11 @@ fun ServerNodeSelectorSection(
                 }
 
                 if (selectedServer != null) {
-                    val hasTestedSel = pingResults.containsKey(selectedServer.id)
-                    val selMs = if (latencyMs > 0) latencyMs else (pingResults[selectedServer.id] ?: selectedServer.pingMs)
-                    val selPingLabel = when {
-                        selMs > 0 -> "$selMs ms"
-                        hasTestedSel -> "Timeout"
-                        else -> "-- ms"
-                    }
-                    val selPingColor = when {
-                        selMs > 0 -> latencyColor(selMs)
-                        hasTestedSel -> DisconnectedRed
-                        else -> TextMuted
-                    }
+                    val (selPingLabel, selPingColor) = formatLatencyStatus(
+                        nodeId = selectedServer.id,
+                        pingResults = pingResults,
+                        isPingingAll = isPingingAll
+                    )
                     Spacer(modifier = Modifier.width(6.dp))
                     Box(
                         modifier = Modifier
@@ -2231,18 +2259,11 @@ fun ServerNodeSelectorSection(
 
                                         Spacer(modifier = Modifier.width(6.dp))
 
-                                        val nodeTested = pingResults.containsKey(node.id)
-                                        val nodeMs = if (nodeTested) (pingResults[node.id] ?: 0) else node.pingMs
-                                        val nodePingText = when {
-                                            nodeMs > 0 -> "$nodeMs ms"
-                                            nodeTested -> "Timeout"
-                                            else -> "-- ms"
-                                        }
-                                        val nodePingColor = when {
-                                            nodeMs > 0 -> latencyColor(nodeMs)
-                                            nodeTested -> DisconnectedRed
-                                            else -> TextMuted
-                                        }
+                                        val (nodePingText, nodePingColor) = formatLatencyStatus(
+                                            nodeId = node.id,
+                                            pingResults = pingResults,
+                                            isPingingAll = isPingingAll
+                                        )
 
                                         Column(horizontalAlignment = Alignment.End) {
                                             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -2613,6 +2634,7 @@ fun BottomThreeColumnStatsRow(
     speedDownBps: Long,
     totalDownBytes: Long,
     latencyMs: Int,
+    isOffline: Boolean = false,
     isTestingLatency: Boolean = false,
     protocolBadge: String,
     onLatencyClick: () -> Unit = {}
@@ -2657,9 +2679,19 @@ fun BottomThreeColumnStatsRow(
                     .background(BorderSubtle)
             )
             StatColumnItem(
-                accentTint = if (isTestingLatency) CyanBadge else if (latencyMs in 1..119) NeonGreen else ConnectingYellow,
+                accentTint = when {
+                    isTestingLatency -> CyanBadge
+                    isOffline -> DisconnectedRed
+                    latencyMs > 0 -> latencyColor(latencyMs)
+                    else -> TextMuted
+                },
                 label = if (isTestingLatency) "TESTING..." else "LATENCY",
-                primaryValue = if (isTestingLatency) "..." else if (latencyMs > 0) "$latencyMs ms" else "-- ms",
+                primaryValue = when {
+                    isTestingLatency -> "..."
+                    isOffline -> "Offline"
+                    latencyMs > 0 -> "$latencyMs ms"
+                    else -> "--"
+                },
                 secondaryValue = if (isTestingLatency) "HTTP 204" else protocolBadge,
                 modifier = Modifier
                     .weight(1f)

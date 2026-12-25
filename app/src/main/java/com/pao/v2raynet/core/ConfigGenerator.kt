@@ -21,31 +21,36 @@ object ConfigGenerator {
     fun generateXrayConfig(
         node: ServerNode,
         bypassLan: Boolean = true,
-        muxEnabled: Boolean = false
+        muxEnabled: Boolean = false,
+        socksPort: Int = LOCAL_SOCKS_PORT,
+        enableStats: Boolean = true,
+        logLevel: String = "info"
     ): String {
         val root = JsonObject()
 
         // Info-level logging enables real-time connection & routing telemetry via onEmitStatus
         root.add("log", JsonObject().apply {
-            addProperty("loglevel", "info")
+            addProperty("loglevel", logLevel)
         })
 
         // Enable Xray stats so queryAllOutboundTrafficStats() reports real uplink/downlink bytes
-        root.add("stats", JsonObject())
-        root.add("policy", JsonObject().apply {
-            add("levels", JsonObject().apply {
-                add("8", JsonObject().apply {
-                    addProperty("connIdle", 300)
-                    addProperty("downlinkOnly", 1)
-                    addProperty("handshake", 4)
-                    addProperty("uplinkOnly", 1)
+        if (enableStats) {
+            root.add("stats", JsonObject())
+            root.add("policy", JsonObject().apply {
+                add("levels", JsonObject().apply {
+                    add("8", JsonObject().apply {
+                        addProperty("connIdle", 300)
+                        addProperty("downlinkOnly", 1)
+                        addProperty("handshake", 4)
+                        addProperty("uplinkOnly", 1)
+                    })
+                })
+                add("system", JsonObject().apply {
+                    addProperty("statsOutboundUplink", true)
+                    addProperty("statsOutboundDownlink", true)
                 })
             })
-            add("system", JsonObject().apply {
-                addProperty("statsOutboundUplink", true)
-                addProperty("statsOutboundDownlink", true)
-            })
-        })
+        }
 
         // DNS configuration with bootstrap bypass rule for the proxy server hostname
         root.add("dns", JsonObject().apply {
@@ -58,11 +63,11 @@ object ConfigGenerator {
             })
         })
 
-        // Standard SOCKS5 inbound on 127.0.0.1:10808 (UDP enabled for hev-socks5-tunnel)
+        // Standard SOCKS5 inbound on 127.0.0.1:<socksPort> (UDP enabled for hev-socks5-tunnel)
         root.add("inbounds", JsonArray().apply {
             add(JsonObject().apply {
                 addProperty("tag", "socks-in")
-                addProperty("port", LOCAL_SOCKS_PORT)
+                addProperty("port", socksPort)
                 addProperty("listen", LOCAL_SOCKS_HOST)
                 addProperty("protocol", "socks")
                 add("sniffing", JsonObject().apply {
