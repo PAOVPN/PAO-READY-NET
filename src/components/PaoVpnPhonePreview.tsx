@@ -1547,7 +1547,7 @@ export function PaoVpnPhonePreview() {
       {/* Main Scrollable Area with subtle falling stars backdrop */}
       <div className="relative flex-1 min-h-0 flex flex-col overflow-hidden">
         <FallingStarsBackground />
-        <div className="relative z-10 flex-1 px-4 pt-1 pb-3 flex flex-col min-h-0 overflow-y-auto dark-scroll">
+        <div className="relative z-10 flex-1 px-4 pt-1 pb-0 flex flex-col min-h-0 overflow-y-auto dark-scroll">
         {/* 2. Announcement Marquee Banner */}
         <div className="w-full rounded-full bg-[#131B24] border border-[#1F2B38] overflow-hidden shrink-0">
           <div className="px-3 py-2 flex items-center gap-2">
@@ -1875,8 +1875,8 @@ export function PaoVpnPhonePreview() {
         </div>
 
         {/* 4. Center Power Button */}
-        <div className="flex-1 flex flex-col items-center justify-center py-1.5">
-          <div className="relative w-40 h-40 flex items-center justify-center">
+        <div className="w-full flex-1 shrink-0 flex flex-col items-center justify-center py-4">
+          <div className="relative w-40 h-40 mx-auto flex items-center justify-center">
             {connectionState === 'CONNECTED' && (
               <div
                 className="absolute inset-2 rounded-full border-2 border-[#00E676]/45 pointer-events-none animate-ping"

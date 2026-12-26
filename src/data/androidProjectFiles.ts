@@ -7881,6 +7881,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -8671,140 +8672,160 @@ fun PaoV2RayApp() {
                 FallingStarsBackground(
                     modifier = Modifier.fillMaxSize()
                 )
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .verticalScroll(rememberScrollState())
-                        .padding(horizontal = 16.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
+                BoxWithConstraints(
+                    modifier = Modifier.fillMaxSize()
                 ) {
-                Spacer(modifier = Modifier.height(6.dp))
-
-                AnnouncementBar(
-                    versionBadge = announcementVersion,
-                    text = announcementText,
-                    isUpdating = isUpdatingServers
-                )
-
-                Spacer(modifier = Modifier.height(14.dp))
-
-                ServerNodeSelectorSection(
-                    servers = servers,
-                    selectedServer = selectedServer,
-                    lastSyncedLabel = lastSyncedLabel,
-                    latencyMs = displayedLatencyMs,
-                    pingResults = pingResults,
-                    activeConnectedId = effectiveActiveNodeId,
-                    verifiedLatencyMs = verifiedLatencyMs,
-                    isPingingAll = isPingingAll,
-                    onPingAll = { pingAllServers() },
-                    isAdminMode = isAdminMode,
-                    isExpanded = isServerListExpanded,
-                    onToggleExpand = { isServerListExpanded = !isServerListExpanded },
-                    onAddServer = {
-                        editingCustomServer = null
-                        customDialogInitialTab = 0
-                        showCustomServerDialog = true
-                    },
-                    onExportServer = { node ->
-                        exportTargetServer = node
-                        showExportVipDialog = true
-                    },
-                    onEditServer = { node ->
-                        editingCustomServer = node
-                        customDialogInitialTab = 1
-                        showCustomServerDialog = true
-                    },
-                    onDeleteServer = { node ->
-                        repository.deleteCustomServer(node.id)
-                        val merged = repository.getMergedServers()
-                        servers = merged
-                        if (selectedServer?.id == node.id) {
-                            if (tunnelState != TunnelState.DISCONNECTED) {
-                                stopVpnService()
-                            }
-                            val nextNode = merged.firstOrNull()
-                            selectedServer = nextNode
-                            repository.setSelectedServerId(nextNode?.id)
-                        }
-                        VpnRuntimeState.appendLog("WARN", "Deleted custom server: \${node.name}")
-                    },
-                    onSelectServer = { node ->
-                        selectedServer = node
-                        repository.setSelectedServerId(node.id)
-                        isServerListExpanded = false
-                        VpnRuntimeState.appendLog(
-                            "INFO",
-                            if (!isAdminMode && node.isProtected) {
-                                "Selected protected VIP node: \${node.name}"
-                            } else {
-                                "Selected node: \${node.name} (\${node.protocol.displayName} :\${node.port})"
-                            }
-                        )
-                        if (tunnelState != TunnelState.DISCONNECTED) {
-                            stopVpnService()
-                        }
-                    }
-                )
-
-                val activeExpiry = selectedServer?.expiresAt?.trim()?.takeIf { it.isNotBlank() }
-                if (activeExpiry != null) {
-                    Spacer(modifier = Modifier.height(10.dp))
-                    VipExpirationBanner(expiresAt = activeExpiry)
-                }
-
-                Spacer(modifier = Modifier.height(22.dp))
-
-                PowerButtonSection(
-                    tunnelState = tunnelState,
-                    isDisconnecting = isDisconnecting,
-                    connectedSinceMs = connectedSinceMs,
-                    selectedServerName = selectedServer?.name,
-                    onClick = { toggleVpnConnection() }
-                )
-
-                val errorBanner = connectionError
-                if (!errorBanner.isNullOrBlank() && tunnelState == TunnelState.DISCONNECTED) {
-                    Spacer(modifier = Modifier.height(14.dp))
-                    Surface(
+                    val viewportHeight = maxHeight
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .clickable { VpnRuntimeState.clearConnectionError() },
-                        shape = RoundedCornerShape(12.dp),
-                        color = Color(0xFF280D11),
-                        border = BorderStroke(1.dp, DisconnectedRed.copy(alpha = 0.75f))
+                            .verticalScroll(rememberScrollState())
+                            .heightIn(min = viewportHeight)
+                            .padding(horizontal = 16.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalAlignment = Alignment.CenterHorizontally
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Warning,
-                                contentDescription = null,
-                                tint = DisconnectedRed,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = errorBanner,
-                                color = Color(0xFFFFB4B4),
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Icon(
-                                imageVector = Icons.Rounded.Close,
-                                contentDescription = "Dismiss",
-                                tint = TextMuted,
-                                modifier = Modifier.size(16.dp)
-                            )
-                        }
-                    }
-                }
+                            Spacer(modifier = Modifier.height(6.dp))
 
-                Spacer(modifier = Modifier.height(20.dp))
+                            AnnouncementBar(
+                                versionBadge = announcementVersion,
+                                text = announcementText,
+                                isUpdating = isUpdatingServers
+                            )
+
+                            Spacer(modifier = Modifier.height(14.dp))
+
+                            ServerNodeSelectorSection(
+                                servers = servers,
+                                selectedServer = selectedServer,
+                                lastSyncedLabel = lastSyncedLabel,
+                                latencyMs = displayedLatencyMs,
+                                pingResults = pingResults,
+                                activeConnectedId = effectiveActiveNodeId,
+                                verifiedLatencyMs = verifiedLatencyMs,
+                                isPingingAll = isPingingAll,
+                                onPingAll = { pingAllServers() },
+                                isAdminMode = isAdminMode,
+                                isExpanded = isServerListExpanded,
+                                onToggleExpand = { isServerListExpanded = !isServerListExpanded },
+                                onAddServer = {
+                                    editingCustomServer = null
+                                    customDialogInitialTab = 0
+                                    showCustomServerDialog = true
+                                },
+                                onExportServer = { node ->
+                                    exportTargetServer = node
+                                    showExportVipDialog = true
+                                },
+                                onEditServer = { node ->
+                                    editingCustomServer = node
+                                    customDialogInitialTab = 1
+                                    showCustomServerDialog = true
+                                },
+                                onDeleteServer = { node ->
+                                    repository.deleteCustomServer(node.id)
+                                    val merged = repository.getMergedServers()
+                                    servers = merged
+                                    if (selectedServer?.id == node.id) {
+                                        if (tunnelState != TunnelState.DISCONNECTED) {
+                                            stopVpnService()
+                                        }
+                                        val nextNode = merged.firstOrNull()
+                                        selectedServer = nextNode
+                                        repository.setSelectedServerId(nextNode?.id)
+                                    }
+                                    VpnRuntimeState.appendLog("WARN", "Deleted custom server: \${node.name}")
+                                },
+                                onSelectServer = { node ->
+                                    selectedServer = node
+                                    repository.setSelectedServerId(node.id)
+                                    isServerListExpanded = false
+                                    VpnRuntimeState.appendLog(
+                                        "INFO",
+                                        if (!isAdminMode && node.isProtected) {
+                                            "Selected protected VIP node: \${node.name}"
+                                        } else {
+                                            "Selected node: \${node.name} (\${node.protocol.displayName} :\${node.port})"
+                                        }
+                                    )
+                                    if (tunnelState != TunnelState.DISCONNECTED) {
+                                        stopVpnService()
+                                    }
+                                }
+                            )
+
+                            val activeExpiry = selectedServer?.expiresAt?.trim()?.takeIf { it.isNotBlank() }
+                            if (activeExpiry != null) {
+                                Spacer(modifier = Modifier.height(10.dp))
+                                VipExpirationBanner(expiresAt = activeExpiry)
+                            }
+                        }
+
+                        // Dead-center CONNECT button and status badge between server selector card and bottom stats bar
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 16.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            PowerButtonSection(
+                                tunnelState = tunnelState,
+                                isDisconnecting = isDisconnecting,
+                                connectedSinceMs = connectedSinceMs,
+                                selectedServerName = selectedServer?.name,
+                                onClick = { toggleVpnConnection() }
+                            )
+
+                            val errorBanner = connectionError
+                            if (!errorBanner.isNullOrBlank() && tunnelState == TunnelState.DISCONNECTED) {
+                                Spacer(modifier = Modifier.height(14.dp))
+                                Surface(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .clickable { VpnRuntimeState.clearConnectionError() },
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = Color(0xFF280D11),
+                                    border = BorderStroke(1.dp, DisconnectedRed.copy(alpha = 0.75f))
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Warning,
+                                            contentDescription = null,
+                                            tint = DisconnectedRed,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = errorBanner,
+                                            color = Color(0xFFFFB4B4),
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Icon(
+                                            imageVector = Icons.Rounded.Close,
+                                            contentDescription = "Dismiss",
+                                            tint = TextMuted,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        // Zero-height anchor keeps the hero section vertically centered above the bottom stats bar
+                        Spacer(modifier = Modifier.height(0.dp))
+                    }
                 }
             }
         }
@@ -10374,6 +10395,7 @@ fun PowerButtonSection(
     }
 
     Column(
+        modifier = Modifier.fillMaxWidth(),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
