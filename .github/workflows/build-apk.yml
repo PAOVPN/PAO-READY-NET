@@ -110,40 +110,43 @@ jobs:
           build_dnstt "x86_64" "amd64" "" "$NDK_BIN/x86_64-linux-android24-clang"
           build_dnstt "x86" "386" "" "$NDK_BIN/i686-linux-android24-clang"
 
-      - name: Set up Go 1.20.14 for Hysteria v1.3.5 (ZiVPN UDP)
-        uses: actions/setup-go@v5
-        with:
-          go-version: '1.20.14'
-
-      - name: Build libhysteria.so (ZiVPN UDP Client) from source
+      - name: Download ZiVPN-compatible libhysteria.so (zahidbd2/udp-zivpn)
         run: |
           set -euo pipefail
-          rm -rf hysteria-src
-          git clone --depth 1 --branch v1.3.5 https://github.com/apernet/hysteria.git hysteria-src
-          cd hysteria-src
+          FALLBACK_TAG="udp-zivpn_1.4.9"
+          LATEST_TAG=$(curl -fsSL "https://api.github.com/repos/zahidbd2/udp-zivpn/releases/latest" \
+            | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)
+          RELEASE_TAG="${LATEST_TAG:-$FALLBACK_TAG}"
+          echo "Using zahidbd2/udp-zivpn release tag: ${RELEASE_TAG} (fallback: ${FALLBACK_TAG})"
 
-          build_hysteria() {
+          download_zivpn() {
             local ABI="$1"
-            local GOARCH="$2"
-            local GOARM_ENV="$3"
+            local ASSET="$2"
             local OUT_DIR="$GITHUB_WORKSPACE/app/src/main/jniLibs/$ABI"
+            local OUT_FILE="$OUT_DIR/libhysteria.so"
             mkdir -p "$OUT_DIR"
-            echo "Building libhysteria.so for $ABI (GOARCH=$GOARCH GOARM=$GOARM_ENV)..."
-            CGO_ENABLED=0 GOOS=linux GOARCH="$GOARCH" GOARM="$GOARM_ENV" \
-              go build -trimpath -ldflags="-s -w" -o "$OUT_DIR/libhysteria.so" ./app/cmd
-            chmod 755 "$OUT_DIR/libhysteria.so"
-            test -s "$OUT_DIR/libhysteria.so"
-            ls -lh "$OUT_DIR/libhysteria.so"
-            file "$OUT_DIR/libhysteria.so" || true
+
+            local URL_PRIMARY="https://github.com/zahidbd2/udp-zivpn/releases/download/${RELEASE_TAG}/${ASSET}"
+            local URL_FALLBACK="https://github.com/zahidbd2/udp-zivpn/releases/download/${FALLBACK_TAG}/${ASSET}"
+
+            echo "Downloading ${ASSET} -> jniLibs/${ABI}/libhysteria.so"
+            if ! curl -fsSL -L -o "$OUT_FILE" "$URL_PRIMARY"; then
+              echo "Primary download failed (${URL_PRIMARY}), trying fallback (${URL_FALLBACK})..."
+              curl -fsSL -L -o "$OUT_FILE" "$URL_FALLBACK"
+            fi
+
+            chmod 755 "$OUT_FILE"
+            test -s "$OUT_FILE"
+            ls -lh "$OUT_FILE"
+            file "$OUT_FILE" || true
           }
 
-          build_hysteria "arm64-v8a" "arm64" ""
-          build_hysteria "armeabi-v7a" "arm" "7"
-          build_hysteria "x86_64" "amd64" ""
-          build_hysteria "x86" "386" ""
+          download_zivpn "arm64-v8a" "udp-zivpn-linux-arm64"
+          download_zivpn "armeabi-v7a" "udp-zivpn-linux-arm"
+          download_zivpn "x86_64" "udp-zivpn-linux-amd64"
 
-          cd ..
-          rm -rf hysteria-src
+          # Log supported CLI flags from the x86_64 binary for CI diagnostics
+          timeout 2 "$GITHUB_WORKSPACE/app/src/main/jniLibs/x86_64/libhysteria.so" --help 2>&1 || true
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4

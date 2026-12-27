@@ -716,19 +716,30 @@ object RealLatencyTester {
         return try {
             tempConfig.writeText(configJson.toString(), Charsets.UTF_8)
             try { tempConfig.setReadable(true, false) } catch (_: Throwable) {}
-            val proc = ProcessBuilder(
-                listOf(binaryFile.absolutePath, "client", "-c", tempConfig.absolutePath)
-            ).directory(context.cacheDir)
-                .redirectErrorStream(true)
-                .apply {
-                    ZiVpnTunnelManager.configureAndroidGoEnv(environment(), context.cacheDir)
-                }
-                .start()
-            process = proc
-            drainThread = drainProcessOutput(proc)
+            val candidates = ZiVpnTunnelManager.buildCliCandidates(binaryFile, tempConfig)
+            var started = false
+            for ((index, cmd) in candidates.withIndex()) {
+                val proc = ProcessBuilder(cmd)
+                    .directory(context.cacheDir)
+                    .redirectErrorStream(true)
+                    .apply {
+                        ZiVpnTunnelManager.configureAndroidGoEnv(environment(), context.cacheDir)
+                    }
+                    .start()
+                process = proc
+                drainThread = drainProcessOutput(proc)
 
-            val listenBudget = remainingMs(deadlineMs).coerceAtMost(3500)
-            if (!waitForLocalPort(LOCALHOST, freePort, listenBudget, proc)) {
+                val listenBudget = remainingMs(deadlineMs).coerceAtMost(3500)
+                if (waitForLocalPort(LOCALHOST, freePort, listenBudget, proc)) {
+                    started = true
+                    break
+                }
+                val aliveAfter = proc.isAlive
+                destroyProcess(proc)
+                try { drainThread?.interrupt() } catch (_: Throwable) {}
+                if (aliveAfter || index == candidates.lastIndex) break
+            }
+            if (!started) {
                 return 0
             }
 

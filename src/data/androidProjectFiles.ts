@@ -3370,18 +3370,19 @@ import java.net.Socket
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Manages ZiVPN UDP (\`zahidbd2/udp-zivpn\` / Hysteria v1.3.5) tunnels using the native
+ * Manages ZiVPN UDP (\`zahidbd2/udp-zivpn\` modified Hysteria v1 core) tunnels using the native
  * \`libhysteria.so\` binary extracted into \`applicationInfo.nativeLibraryDir\`:
  * 1. Writes \`zivpn_client.json\` in \`cacheDir\` in official ZiVPN UDP format:
- *    - \`server\`: \`IP:port\` or port-hopping range \`IP:6000-19999\` (uses pre-resolved IP so Go's
- *      static \`GOOS=linux\` binary never fails \`/etc/resolv.conf\` DNS lookups on Android)
+ *    - \`server\`: \`IP:6000-19999\` (defaults to \`6000-19999\` if a single port or blank is supplied;
+ *      uses pre-resolved IP so Go's static binary never fails \`/etc/resolv.conf\` DNS lookups on Android)
  *    - \`protocol\`: \`"udp"\`
- *    - \`obfs\`: user-supplied obfs string (omitted if blank)
- *    - \`auth_str\`: password
+ *    - \`obfs\`: user-supplied obfs string, defaulting to \`"zivpn"\` when blank
+ *    - \`auth\` & \`auth_str\`: password (both keys included for compatibility)
  *    - \`insecure\`: \`true\`
  *    - \`up_mbps\` / \`down_mbps\`: \`100\`
  *    - \`socks5\`: \`{ "listen": "127.0.0.1:10808", "disable_udp": false }\`
- * 2. Executes \`\${applicationInfo.nativeLibraryDir}/libhysteria.so client -c <config>\` with
+ * 2. Executes \`\${applicationInfo.nativeLibraryDir}/libhysteria.so -c <config> client\` (with
+ *    automatic fallback to \`client -c <config>\` or \`--config <config>\` if CLI flags differ) using
  *    Android-safe \`HOME\`, \`TMPDIR\`, and \`SSL_CERT_DIR\` environment variables.
  * 3. Streams process output (stdout + stderr) into [VpnRuntimeState] Developer Logs.
  * 4. Provides VPS IP resolution & IPv4 CIDR exclusion helpers so VPN TUN never loops
@@ -3417,6 +3418,9 @@ class ZiVpnTunnelManager(private val vpnService: VpnService) {
         }
         val obfs = node.obfs?.trim()?.takeIf { it.isNotBlank() }
 
+        val effectivePortSpec = resolveEffectivePortSpec(endpoint.portSpec)
+        val effectiveObfs = obfs ?: DEFAULT_OBFS
+
         val targetIp = preResolvedIp?.trim()?.takeIf { it.isNotBlank() }
             ?: resolveServerIp(endpoint.cleanHost)
         resolvedServerIp = targetIp
@@ -3426,69 +3430,85 @@ class ZiVpnTunnelManager(private val vpnService: VpnService) {
 
         val configFile = writeClientConfig(
             serverHost = serverHostForConfig,
-            portSpec = endpoint.portSpec,
-            obfs = obfs,
+            portSpec = effectivePortSpec,
+            obfs = effectiveObfs,
             password = password
         )
 
-        val cmd = listOf(
-            binaryFile.absolutePath,
-            "client",
-            "-c",
-            configFile.absolutePath
-        )
+        val candidates = buildCliCandidates(binaryFile, configFile)
+        var lastError: Throwable? = null
 
-        val obfsLog = obfs ?: "(omitted)"
-        VpnRuntimeState.appendLog(
-            "ZIVPN",
-            "Starting $HYSTERIA_BINARY_NAME client -c \${configFile.name} (server=\${formatServerAddress(serverHostForConfig, endpoint.portSpec)}, protocol=udp, obfs=$obfsLog)"
-        )
-
-        val process = try {
-            ProcessBuilder(cmd)
-                .directory(vpnService.cacheDir)
-                .redirectErrorStream(true)
-                .apply {
-                    configureAndroidGoEnv(environment(), vpnService.cacheDir)
-                }
-                .start()
-        } catch (t: Throwable) {
-            val abis = Build.SUPPORTED_ABIS.joinToString(",")
-            throw IllegalStateException(
-                "Failed to execute $HYSTERIA_BINARY_NAME (\${binaryFile.absolutePath}, size=\${binaryFile.length()}B, canExec=\${binaryFile.canExecute()}, abis=[$abis]): \${t.javaClass.simpleName}: \${t.message}",
-                t
-            )
-        }
-        hysteriaProcess = process
-        running.set(true)
-
-        val recentOutput = StringBuilder()
-        logThread = Thread({
-            try {
-                process.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
-                    var line = reader.readLine()
-                    while (line != null) {
-                        val trimmed = line.trim()
-                        if (trimmed.isNotEmpty()) {
-                            synchronized(recentOutput) {
-                                if (recentOutput.length < 1024) {
-                                    if (recentOutput.isNotEmpty()) recentOutput.append(" | ")
-                                    recentOutput.append(trimmed)
-                                }
-                            }
-                            VpnRuntimeState.appendLog("ZIVPN", trimmed)
-                        }
-                        line = reader.readLine()
-                    }
-                }
-            } catch (_: Throwable) {
+        for ((index, cmd) in candidates.withIndex()) {
+            val argsSummary = cmd.drop(1).joinToString(" ") { arg ->
+                if (arg == configFile.absolutePath) configFile.name else arg
             }
-        }, "zivpn-log-reader").apply {
-            isDaemon = true
-            start()
-        }
+            VpnRuntimeState.appendLog(
+                "ZIVPN",
+                "Starting $HYSTERIA_BINARY_NAME $argsSummary (server=\${formatServerAddress(serverHostForConfig, effectivePortSpec)}, protocol=udp, obfs=$effectiveObfs)"
+            )
 
-        waitForSocksListener(process, recentOutput)
+            val process = try {
+                ProcessBuilder(cmd)
+                    .directory(vpnService.cacheDir)
+                    .redirectErrorStream(true)
+                    .apply {
+                        configureAndroidGoEnv(environment(), vpnService.cacheDir)
+                    }
+                    .start()
+            } catch (t: Throwable) {
+                val abis = Build.SUPPORTED_ABIS.joinToString(",")
+                throw IllegalStateException(
+                    "Failed to execute $HYSTERIA_BINARY_NAME (\${binaryFile.absolutePath}, size=\${binaryFile.length()}B, canExec=\${binaryFile.canExecute()}, abis=[$abis]): \${t.javaClass.simpleName}: \${t.message}",
+                    t
+                )
+            }
+            hysteriaProcess = process
+            running.set(true)
+
+            val recentOutput = StringBuilder()
+            logThread = Thread({
+                try {
+                    process.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+                        var line = reader.readLine()
+                        while (line != null) {
+                            val trimmed = line.trim()
+                            if (trimmed.isNotEmpty()) {
+                                synchronized(recentOutput) {
+                                    if (recentOutput.length < 1024) {
+                                        if (recentOutput.isNotEmpty()) recentOutput.append(" | ")
+                                        recentOutput.append(trimmed)
+                                    }
+                                }
+                                VpnRuntimeState.appendLog("ZIVPN", trimmed)
+                            }
+                            line = reader.readLine()
+                        }
+                    }
+                } catch (_: Throwable) {
+                }
+            }, "zivpn-log-reader").apply {
+                isDaemon = true
+                start()
+            }
+
+            try {
+                waitForSocksListener(process, recentOutput)
+                return
+            } catch (err: IllegalStateException) {
+                lastError = err
+                val errText = synchronized(recentOutput) { recentOutput.toString() }
+                val canRetryFlags = index < candidates.lastIndex && isCliFlagError(errText)
+                stop()
+                if (!canRetryFlags) {
+                    throw err
+                }
+                VpnRuntimeState.appendLog(
+                    "ZIVPN",
+                    "CLI flags rejected by $HYSTERIA_BINARY_NAME, retrying alternate ZiVPN flag order..."
+                )
+            }
+        }
+        throw lastError ?: IllegalStateException("Failed to start $HYSTERIA_BINARY_NAME")
     }
 
     private fun writeClientConfig(
@@ -3515,6 +3535,7 @@ class ZiVpnTunnelManager(private val vpnService: VpnService) {
         }
 
         val redacted = json.deepCopy().apply {
+            addProperty("auth", "***")
             addProperty("auth_str", "***")
         }
         VpnRuntimeState.appendLog("ZIVPN", "Generated $CONFIG_FILE_NAME: $redacted")
@@ -3644,8 +3665,49 @@ class ZiVpnTunnelManager(private val vpnService: VpnService) {
         }
 
         /**
-         * Builds the official ZiVPN UDP (Hysteria v1.3.5) client JSON configuration.
-         * Omits \`"obfs"\` when blank so servers without obfuscation complete the handshake cleanly.
+         * Returns the CLI argument list candidates for ZiVPN-compatible \`libhysteria.so\`:
+         * prefers \`-c <config> client\`, then falls back to \`client -c <config>\` and \`--config <config>\`.
+         */
+        fun buildCliCandidates(binaryFile: File, configFile: File): List<List<String>> = listOf(
+            listOf(binaryFile.absolutePath, "-c", configFile.absolutePath, "client"),
+            listOf(binaryFile.absolutePath, "client", "-c", configFile.absolutePath),
+            listOf(binaryFile.absolutePath, "--config", configFile.absolutePath)
+        )
+
+        fun isCliFlagError(output: String): Boolean {
+            if (output.isBlank()) return false
+            val lower = output.lowercase()
+            return lower.contains("unknown shorthand flag") ||
+                lower.contains("unknown flag") ||
+                lower.contains("unknown command") ||
+                lower.contains("flag provided but not defined") ||
+                lower.contains("usage:")
+        }
+
+        /**
+         * Resolves the effective ZiVPN port specification for \`zivpn_client.json\`.
+         * Preserves explicit port-hopping ranges (e.g. \`6000-19999\`, \`20000-50000\`) and
+         * defaults blank or single-port values to \`6000-19999\`.
+         */
+        fun resolveEffectivePortSpec(portSpec: String?): String {
+            val clean = portSpec?.trim().orEmpty()
+            if (clean.contains('-') || clean.contains(',')) {
+                val normalized = normalizePortSpec(clean).second
+                if (normalized.contains('-') || normalized.contains(',')) {
+                    return normalized
+                }
+            }
+            return DEFAULT_PORT_RANGE
+        }
+
+        /**
+         * Builds the official ZiVPN UDP client JSON configuration:
+         * - \`server\`: \`<IP>:6000-19999\` (defaults to \`6000-19999\` when blank or single port)
+         * - \`protocol\`: \`"udp"\`
+         * - \`obfs\`: defaults to \`"zivpn"\` when blank
+         * - \`auth\` and \`auth_str\`: password (both keys included for compatibility)
+         * - \`insecure\`: \`true\`, \`up_mbps\`: \`100\`, \`down_mbps\`: \`100\`
+         * - \`socks5\`: \`{ "listen": "127.0.0.1:10808", "disable_udp": false }\`
          */
         fun buildClientConfigJson(
             serverHost: String,
@@ -3655,14 +3717,15 @@ class ZiVpnTunnelManager(private val vpnService: VpnService) {
             listenHost: String = ConfigGenerator.LOCAL_SOCKS_HOST,
             listenPort: Int = ConfigGenerator.LOCAL_SOCKS_PORT
         ): JsonObject {
-            val cleanObfs = obfs?.trim()?.takeIf { it.isNotBlank() }
+            val effectivePortSpec = resolveEffectivePortSpec(portSpec)
+            val cleanObfs = obfs?.trim()?.takeIf { it.isNotBlank() } ?: DEFAULT_OBFS
+            val cleanPassword = password.trim()
             return JsonObject().apply {
-                addProperty("server", formatServerAddress(serverHost, portSpec))
+                addProperty("server", formatServerAddress(serverHost, effectivePortSpec))
                 addProperty("protocol", "udp")
-                if (cleanObfs != null) {
-                    addProperty("obfs", cleanObfs)
-                }
-                addProperty("auth_str", password.trim())
+                addProperty("obfs", cleanObfs)
+                addProperty("auth", cleanPassword)
+                addProperty("auth_str", cleanPassword)
                 addProperty("insecure", true)
                 addProperty("up_mbps", DEFAULT_UP_MBPS)
                 addProperty("down_mbps", DEFAULT_DOWN_MBPS)
@@ -4535,19 +4598,30 @@ object RealLatencyTester {
         return try {
             tempConfig.writeText(configJson.toString(), Charsets.UTF_8)
             try { tempConfig.setReadable(true, false) } catch (_: Throwable) {}
-            val proc = ProcessBuilder(
-                listOf(binaryFile.absolutePath, "client", "-c", tempConfig.absolutePath)
-            ).directory(context.cacheDir)
-                .redirectErrorStream(true)
-                .apply {
-                    ZiVpnTunnelManager.configureAndroidGoEnv(environment(), context.cacheDir)
-                }
-                .start()
-            process = proc
-            drainThread = drainProcessOutput(proc)
+            val candidates = ZiVpnTunnelManager.buildCliCandidates(binaryFile, tempConfig)
+            var started = false
+            for ((index, cmd) in candidates.withIndex()) {
+                val proc = ProcessBuilder(cmd)
+                    .directory(context.cacheDir)
+                    .redirectErrorStream(true)
+                    .apply {
+                        ZiVpnTunnelManager.configureAndroidGoEnv(environment(), context.cacheDir)
+                    }
+                    .start()
+                process = proc
+                drainThread = drainProcessOutput(proc)
 
-            val listenBudget = remainingMs(deadlineMs).coerceAtMost(3500)
-            if (!waitForLocalPort(LOCALHOST, freePort, listenBudget, proc)) {
+                val listenBudget = remainingMs(deadlineMs).coerceAtMost(3500)
+                if (waitForLocalPort(LOCALHOST, freePort, listenBudget, proc)) {
+                    started = true
+                    break
+                }
+                val aliveAfter = proc.isAlive
+                destroyProcess(proc)
+                try { drainThread?.interrupt() } catch (_: Throwable) {}
+                if (aliveAfter || index == candidates.lastIndex) break
+            }
+            if (!started) {
                 return 0
             }
 
@@ -4930,11 +5004,12 @@ class PaoVpnService : VpnService() {
                 when (node.protocol) {
                     VpnProtocol.ZIVPN -> {
                         val endpoint = ZiVpnTunnelManager.parseEndpoint(node.host, node.portRange, node.port)
-                        val obfsDisplay = node.obfs?.trim()?.takeIf { it.isNotBlank() } ?: "(none)"
+                        val effectivePortSpec = ZiVpnTunnelManager.resolveEffectivePortSpec(endpoint.portSpec)
+                        val obfsDisplay = node.obfs?.trim()?.takeIf { it.isNotBlank() } ?: ZiVpnTunnelManager.DEFAULT_OBFS
                         excludeVpsIp = ZiVpnTunnelManager.resolveServerIp(endpoint.cleanHost)
                         VpnRuntimeState.appendLog(
                             "ZIVPN",
-                            "[1/3] Starting ZiVPN UDP (\${ZiVpnTunnelManager.formatServerAddress(endpoint.cleanHost, endpoint.portSpec)}, protocol=udp, obfs=$obfsDisplay, ip=\${excludeVpsIp ?: "unresolved"}) -> 127.0.0.1:10808"
+                            "[1/3] Starting ZiVPN UDP (\${ZiVpnTunnelManager.formatServerAddress(endpoint.cleanHost, effectivePortSpec)}, protocol=udp, obfs=$obfsDisplay, ip=\${excludeVpsIp ?: "unresolved"}) -> 127.0.0.1:10808"
                         )
                         val ziMgr = ZiVpnTunnelManager(this@PaoVpnService)
                         ziVpnTunnelManager = ziMgr
@@ -11019,18 +11094,18 @@ fun AddImportServerBottomSheet(
     var zivpnPortSpec by remember(editingNode) {
         mutableStateOf(
             if (editingNode?.protocol == VpnProtocol.ZIVPN) {
-                editingNode.portRange?.takeIf { it.isNotBlank() } ?: editingNode.port.toString()
+                editingNode.portRange?.takeIf { it.isNotBlank() } ?: ZiVpnTunnelManager.DEFAULT_PORT_RANGE
             } else {
-                ZiVpnTunnelManager.DEFAULT_PORT.toString()
+                ZiVpnTunnelManager.DEFAULT_PORT_RANGE
             }
         )
     }
     var zivpnObfs by remember(editingNode) {
         mutableStateOf(
             if (editingNode?.protocol == VpnProtocol.ZIVPN) {
-                editingNode.obfs?.trim().orEmpty()
+                editingNode.obfs?.trim()?.takeIf { it.isNotBlank() } ?: ZiVpnTunnelManager.DEFAULT_OBFS
             } else {
-                ""
+                ZiVpnTunnelManager.DEFAULT_OBFS
             }
         )
     }
@@ -11528,8 +11603,8 @@ fun AddImportServerBottomSheet(
                                 OutlinedTextField(
                                     value = zivpnObfs,
                                     onValueChange = { zivpnObfs = it },
-                                    label = { Text("Obfs (Optional)", color = TextSecondary, fontSize = 11.sp) },
-                                    placeholder = { Text("Optional (e.g. zivpn)", color = TextMuted, fontSize = 11.sp) },
+                                    label = { Text("Obfs (Default: zivpn)", color = TextSecondary, fontSize = 11.sp) },
+                                    placeholder = { Text("zivpn", color = TextMuted, fontSize = 11.sp) },
                                     colors = fieldColors,
                                     singleLine = true,
                                     modifier = Modifier.weight(0.9f)
@@ -11537,7 +11612,7 @@ fun AddImportServerBottomSheet(
                             }
 
                             Text(
-                                text = "Runs libhysteria.so with zivpn_client.json (protocol=udp, optional obfs, SOCKS5 127.0.0.1:10808, port hopping e.g. 6000-19999, VPS IP excluded from TUN).",
+                                text = "Runs libhysteria.so -c zivpn_client.json client (server=<IP>:6000-19999, obfs=zivpn, auth+auth_str, insecure=true, 100 Mbps, SOCKS5 127.0.0.1:10808).",
                                 color = TextMuted,
                                 fontSize = 10.sp
                             )
@@ -12065,8 +12140,8 @@ fun AddImportServerBottomSheet(
                             onClick = {
                                 if (selectedProtocol == VpnProtocol.ZIVPN) {
                                     val cleanPass = sshPassword.trim()
-                                    val cleanObfs = zivpnObfs.trim().takeIf { it.isNotBlank() }
-                                    val rawPortSpec = zivpnPortSpec.trim().ifBlank { ZiVpnTunnelManager.DEFAULT_PORT.toString() }
+                                    val cleanObfs = zivpnObfs.trim().ifBlank { ZiVpnTunnelManager.DEFAULT_OBFS }
+                                    val rawPortSpec = zivpnPortSpec.trim().ifBlank { ZiVpnTunnelManager.DEFAULT_PORT_RANGE }
                                     val endpoint = ZiVpnTunnelManager.parseEndpoint(serverHost, rawPortSpec)
                                     val cleanHost = endpoint.cleanHost
                                     if (cleanHost.isBlank()) {
@@ -12082,10 +12157,9 @@ fun AddImportServerBottomSheet(
                                         return@Button
                                     }
                                     val primaryPort = endpoint.primaryPort
-                                    val normalizedSpec = endpoint.portSpec
+                                    val normalizedSpec = ZiVpnTunnelManager.resolveEffectivePortSpec(endpoint.portSpec)
                                     val resolvedName = serverName.trim().ifBlank { "ZiVPN $cleanHost" }
                                     val resolvedCode = ServerRepository.detectCountryCode(resolvedName, cleanHost, editingNode?.countryCode)
-                                    val obfsLabel = if (cleanObfs != null) " • obfs=$cleanObfs" else ""
                                     val node = ServerNode(
                                         id = editingNode?.id ?: "custom-\${System.currentTimeMillis()}",
                                         name = resolvedName,
@@ -12094,10 +12168,10 @@ fun AddImportServerBottomSheet(
                                         protocol = VpnProtocol.ZIVPN,
                                         host = cleanHost,
                                         port = primaryPort,
-                                        portRange = if (normalizedSpec.contains('-') || normalizedSpec.contains(',')) normalizedSpec else null,
+                                        portRange = normalizedSpec,
                                         password = cleanPass,
                                         obfs = cleanObfs,
-                                        subtitle = "ZiVPN UDP • :$normalizedSpec$obfsLabel",
+                                        subtitle = "ZiVPN UDP • :$normalizedSpec • obfs=$cleanObfs",
                                         pingMs = editingNode?.pingMs ?: 0,
                                         isProtected = editingNode?.isProtected ?: false,
                                         isCustom = true
@@ -13899,40 +13973,43 @@ jobs:
           build_dnstt "x86_64" "amd64" "" "$NDK_BIN/x86_64-linux-android24-clang"
           build_dnstt "x86" "386" "" "$NDK_BIN/i686-linux-android24-clang"
 
-      - name: Set up Go 1.20.14 for Hysteria v1.3.5 (ZiVPN UDP)
-        uses: actions/setup-go@v5
-        with:
-          go-version: '1.20.14'
-
-      - name: Build libhysteria.so (ZiVPN UDP Client) from source
+      - name: Download ZiVPN-compatible libhysteria.so (zahidbd2/udp-zivpn)
         run: |
           set -euo pipefail
-          rm -rf hysteria-src
-          git clone --depth 1 --branch v1.3.5 https://github.com/apernet/hysteria.git hysteria-src
-          cd hysteria-src
+          FALLBACK_TAG="udp-zivpn_1.4.9"
+          LATEST_TAG=$(curl -fsSL "https://api.github.com/repos/zahidbd2/udp-zivpn/releases/latest" \\
+            | sed -n 's/.*"tag_name":[[:space:]]*"\\([^"]*\\)".*/\\1/p' | head -n 1 || true)
+          RELEASE_TAG="\${LATEST_TAG:-$FALLBACK_TAG}"
+          echo "Using zahidbd2/udp-zivpn release tag: \${RELEASE_TAG} (fallback: \${FALLBACK_TAG})"
 
-          build_hysteria() {
+          download_zivpn() {
             local ABI="$1"
-            local GOARCH="$2"
-            local GOARM_ENV="$3"
+            local ASSET="$2"
             local OUT_DIR="$GITHUB_WORKSPACE/app/src/main/jniLibs/$ABI"
+            local OUT_FILE="$OUT_DIR/libhysteria.so"
             mkdir -p "$OUT_DIR"
-            echo "Building libhysteria.so for $ABI (GOARCH=$GOARCH GOARM=$GOARM_ENV)..."
-            CGO_ENABLED=0 GOOS=linux GOARCH="$GOARCH" GOARM="$GOARM_ENV" \\
-              go build -trimpath -ldflags="-s -w" -o "$OUT_DIR/libhysteria.so" ./app/cmd
-            chmod 755 "$OUT_DIR/libhysteria.so"
-            test -s "$OUT_DIR/libhysteria.so"
-            ls -lh "$OUT_DIR/libhysteria.so"
-            file "$OUT_DIR/libhysteria.so" || true
+
+            local URL_PRIMARY="https://github.com/zahidbd2/udp-zivpn/releases/download/\${RELEASE_TAG}/\${ASSET}"
+            local URL_FALLBACK="https://github.com/zahidbd2/udp-zivpn/releases/download/\${FALLBACK_TAG}/\${ASSET}"
+
+            echo "Downloading \${ASSET} -> jniLibs/\${ABI}/libhysteria.so"
+            if ! curl -fsSL -L -o "$OUT_FILE" "$URL_PRIMARY"; then
+              echo "Primary download failed (\${URL_PRIMARY}), trying fallback (\${URL_FALLBACK})..."
+              curl -fsSL -L -o "$OUT_FILE" "$URL_FALLBACK"
+            fi
+
+            chmod 755 "$OUT_FILE"
+            test -s "$OUT_FILE"
+            ls -lh "$OUT_FILE"
+            file "$OUT_FILE" || true
           }
 
-          build_hysteria "arm64-v8a" "arm64" ""
-          build_hysteria "armeabi-v7a" "arm" "7"
-          build_hysteria "x86_64" "amd64" ""
-          build_hysteria "x86" "386" ""
+          download_zivpn "arm64-v8a" "udp-zivpn-linux-arm64"
+          download_zivpn "armeabi-v7a" "udp-zivpn-linux-arm"
+          download_zivpn "x86_64" "udp-zivpn-linux-amd64"
 
-          cd ..
-          rm -rf hysteria-src
+          # Log supported CLI flags from the x86_64 binary for CI diagnostics
+          timeout 2 "$GITHUB_WORKSPACE/app/src/main/jniLibs/x86_64/libhysteria.so" --help 2>&1 || true
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4

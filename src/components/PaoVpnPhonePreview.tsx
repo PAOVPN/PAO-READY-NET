@@ -302,7 +302,7 @@ export function PaoVpnPhonePreview() {
   const [manualNameserver, setManualNameserver] = useState('');
 
   // ZiVPN UDP (Hysteria) state
-  const [manualZiVpnPortSpec, setManualZiVpnPortSpec] = useState('5667');
+  const [manualZiVpnPortSpec, setManualZiVpnPortSpec] = useState('6000-19999');
   const [manualZiVpnObfs, setManualZiVpnObfs] = useState('zivpn');
 
   // Split Tunneling & Settings toggles
@@ -823,10 +823,12 @@ export function PaoVpnPhonePreview() {
       );
       setManualZiVpnPortSpec(
         nodeToEdit.protocol === 'ZiVPN UDP'
-          ? nodeToEdit.portRange || String(nodeToEdit.port || 5667)
-          : '5667'
+          ? nodeToEdit.portRange || '6000-19999'
+          : '6000-19999'
       );
-      setManualZiVpnObfs(nodeToEdit.protocol === 'ZiVPN UDP' ? nodeToEdit.obfs || '' : '');
+      setManualZiVpnObfs(
+        nodeToEdit.protocol === 'ZiVPN UDP' ? nodeToEdit.obfs || 'zivpn' : 'zivpn'
+      );
     } else {
       setEditingNode(null);
       setCustomTab(tab);
@@ -1070,18 +1072,19 @@ export function PaoVpnPhonePreview() {
       const activeNode = selectedServer;
 
       if (activeNode.protocol === 'ZiVPN UDP') {
-        const portSpec = activeNode.portRange || String(activeNode.port || 5667);
-        const obfs = (activeNode.obfs || '').trim();
-        const obfsText = obfs ? `, obfs=${obfs}` : '';
+        const rawSpec = activeNode.portRange || String(activeNode.port || '');
+        const portSpec =
+          rawSpec.includes('-') || rawSpec.includes(',') ? rawSpec : '6000-19999';
+        const obfs = (activeNode.obfs || '').trim() || 'zivpn';
         appendLog(
           'ZIVPN',
-          `[1/4] Generated cacheDir/zivpn_client.json (server=${activeNode.host}:${portSpec}, protocol=udp${obfsText}, insecure=true, socks5=127.0.0.1:10808, disable_udp=false)`
+          `[1/4] Generated cacheDir/zivpn_client.json (server=${activeNode.host}:${portSpec}, obfs=${obfs}, auth=***, auth_str=***, insecure=true, up_mbps=100, down_mbps=100, socks5=127.0.0.1:10808)`
         );
 
         const t1 = window.setTimeout(() => {
           appendLog(
             'ZIVPN',
-            'Running libhysteria.so client -c zivpn_client.json • SOCKS5 listening on 127.0.0.1:10808'
+            'Running libhysteria.so -c zivpn_client.json client • SOCKS5 listening on 127.0.0.1:10808'
           );
           finishVerifiedConnection(activeNode, `ZiVPN UDP :${portSpec}`);
         }, 550);
@@ -1189,8 +1192,8 @@ export function PaoVpnPhonePreview() {
     if (manualProtocol === 'ZiVPN UDP') {
       const cleanHost = manualHost.trim();
       const cleanPass = manualSshPass.trim();
-      const cleanObfs = manualZiVpnObfs.trim() || undefined;
-      const rawSpec = manualZiVpnPortSpec.trim() || '5667';
+      const cleanObfs = manualZiVpnObfs.trim() || 'zivpn';
+      const rawSpec = manualZiVpnPortSpec.trim() || '6000-19999';
       if (!cleanHost) {
         setFormError('Please enter Server IP / Host.');
         return;
@@ -1204,7 +1207,8 @@ export function PaoVpnPhonePreview() {
         return;
       }
       const { primaryPort, spec, isRange } = normalizeZiVpnPortSpec(rawSpec);
-      const sub = `ZiVPN UDP • :${spec}${cleanObfs ? ` • obfs=${cleanObfs}` : ''}`;
+      const effectiveSpec = isRange ? spec : '6000-19999';
+      const sub = `ZiVPN UDP • :${effectiveSpec} • obfs=${cleanObfs}`;
       const resolvedName = manualName.trim() || `ZiVPN ${cleanHost}`;
       const resolvedCode = detectCountryCode(resolvedName, cleanHost, editingNode?.countryCode);
       const node: ServerNode = {
@@ -1216,7 +1220,7 @@ export function PaoVpnPhonePreview() {
         protocolKey: 'zivpn',
         badgeLabel: 'ZIVPN',
         port: primaryPort,
-        portRange: isRange ? spec : undefined,
+        portRange: effectiveSpec,
         host: cleanHost,
         password: cleanPass,
         obfs: cleanObfs,
@@ -2275,7 +2279,7 @@ export function PaoVpnPhonePreview() {
                               e.target.value.replace(/[^\d-]/g, '').slice(0, 11)
                             )
                           }
-                          placeholder="5667"
+                          placeholder="6000-19999"
                           className="rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-600"
                         />
                       </div>
@@ -2327,16 +2331,17 @@ export function PaoVpnPhonePreview() {
                           type="text"
                           value={manualZiVpnObfs}
                           onChange={(e) => setManualZiVpnObfs(e.target.value)}
-                          placeholder="Obfs (optional)"
+                          placeholder="Obfs (default: zivpn)"
                           className="col-span-2 rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-600"
                         />
                       </div>
 
                       <p className="text-[10px] text-slate-500 leading-snug">
-                        Runs <span className="font-mono text-slate-400">libhysteria.so</span> with{' '}
-                        <span className="font-mono text-slate-400">zivpn_client.json</span> (
-                        <span className="font-mono text-slate-400">protocol=udp</span>, optional obfs, SOCKS5{' '}
-                        <span className="font-mono text-slate-400">127.0.0.1:10808</span>, port hopping e.g. 6000-19999, VPS IP excluded).
+                        Runs <span className="font-mono text-slate-400">libhysteria.so -c zivpn_client.json client</span>{' '}
+                        (<span className="font-mono text-slate-400">6000-19999</span>,{' '}
+                        <span className="font-mono text-slate-400">obfs=zivpn</span>,{' '}
+                        <span className="font-mono text-slate-400">auth+auth_str</span>,{' '}
+                        <span className="font-mono text-slate-400">127.0.0.1:10808</span>).
                       </p>
                     </>
                   ) : manualProtocol === 'SlowDNS' ? (

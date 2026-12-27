@@ -3024,18 +3024,18 @@ fun AddImportServerBottomSheet(
     var zivpnPortSpec by remember(editingNode) {
         mutableStateOf(
             if (editingNode?.protocol == VpnProtocol.ZIVPN) {
-                editingNode.portRange?.takeIf { it.isNotBlank() } ?: editingNode.port.toString()
+                editingNode.portRange?.takeIf { it.isNotBlank() } ?: ZiVpnTunnelManager.DEFAULT_PORT_RANGE
             } else {
-                ZiVpnTunnelManager.DEFAULT_PORT.toString()
+                ZiVpnTunnelManager.DEFAULT_PORT_RANGE
             }
         )
     }
     var zivpnObfs by remember(editingNode) {
         mutableStateOf(
             if (editingNode?.protocol == VpnProtocol.ZIVPN) {
-                editingNode.obfs?.trim().orEmpty()
+                editingNode.obfs?.trim()?.takeIf { it.isNotBlank() } ?: ZiVpnTunnelManager.DEFAULT_OBFS
             } else {
-                ""
+                ZiVpnTunnelManager.DEFAULT_OBFS
             }
         )
     }
@@ -3533,8 +3533,8 @@ fun AddImportServerBottomSheet(
                                 OutlinedTextField(
                                     value = zivpnObfs,
                                     onValueChange = { zivpnObfs = it },
-                                    label = { Text("Obfs (Optional)", color = TextSecondary, fontSize = 11.sp) },
-                                    placeholder = { Text("Optional (e.g. zivpn)", color = TextMuted, fontSize = 11.sp) },
+                                    label = { Text("Obfs (Default: zivpn)", color = TextSecondary, fontSize = 11.sp) },
+                                    placeholder = { Text("zivpn", color = TextMuted, fontSize = 11.sp) },
                                     colors = fieldColors,
                                     singleLine = true,
                                     modifier = Modifier.weight(0.9f)
@@ -3542,7 +3542,7 @@ fun AddImportServerBottomSheet(
                             }
 
                             Text(
-                                text = "Runs libhysteria.so with zivpn_client.json (protocol=udp, optional obfs, SOCKS5 127.0.0.1:10808, port hopping e.g. 6000-19999, VPS IP excluded from TUN).",
+                                text = "Runs libhysteria.so -c zivpn_client.json client (server=<IP>:6000-19999, obfs=zivpn, auth+auth_str, insecure=true, 100 Mbps, SOCKS5 127.0.0.1:10808).",
                                 color = TextMuted,
                                 fontSize = 10.sp
                             )
@@ -4070,8 +4070,8 @@ fun AddImportServerBottomSheet(
                             onClick = {
                                 if (selectedProtocol == VpnProtocol.ZIVPN) {
                                     val cleanPass = sshPassword.trim()
-                                    val cleanObfs = zivpnObfs.trim().takeIf { it.isNotBlank() }
-                                    val rawPortSpec = zivpnPortSpec.trim().ifBlank { ZiVpnTunnelManager.DEFAULT_PORT.toString() }
+                                    val cleanObfs = zivpnObfs.trim().ifBlank { ZiVpnTunnelManager.DEFAULT_OBFS }
+                                    val rawPortSpec = zivpnPortSpec.trim().ifBlank { ZiVpnTunnelManager.DEFAULT_PORT_RANGE }
                                     val endpoint = ZiVpnTunnelManager.parseEndpoint(serverHost, rawPortSpec)
                                     val cleanHost = endpoint.cleanHost
                                     if (cleanHost.isBlank()) {
@@ -4087,10 +4087,9 @@ fun AddImportServerBottomSheet(
                                         return@Button
                                     }
                                     val primaryPort = endpoint.primaryPort
-                                    val normalizedSpec = endpoint.portSpec
+                                    val normalizedSpec = ZiVpnTunnelManager.resolveEffectivePortSpec(endpoint.portSpec)
                                     val resolvedName = serverName.trim().ifBlank { "ZiVPN $cleanHost" }
                                     val resolvedCode = ServerRepository.detectCountryCode(resolvedName, cleanHost, editingNode?.countryCode)
-                                    val obfsLabel = if (cleanObfs != null) " • obfs=$cleanObfs" else ""
                                     val node = ServerNode(
                                         id = editingNode?.id ?: "custom-${System.currentTimeMillis()}",
                                         name = resolvedName,
@@ -4099,10 +4098,10 @@ fun AddImportServerBottomSheet(
                                         protocol = VpnProtocol.ZIVPN,
                                         host = cleanHost,
                                         port = primaryPort,
-                                        portRange = if (normalizedSpec.contains('-') || normalizedSpec.contains(',')) normalizedSpec else null,
+                                        portRange = normalizedSpec,
                                         password = cleanPass,
                                         obfs = cleanObfs,
-                                        subtitle = "ZiVPN UDP • :$normalizedSpec$obfsLabel",
+                                        subtitle = "ZiVPN UDP • :$normalizedSpec • obfs=$cleanObfs",
                                         pingMs = editingNode?.pingMs ?: 0,
                                         isProtected = editingNode?.isProtected ?: false,
                                         isCustom = true
