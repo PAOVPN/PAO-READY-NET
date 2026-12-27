@@ -12,11 +12,19 @@ import java.net.Socket
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Manages ZiVPN UDP (`zahidbd2/udp-zivpn`) tunnels using the native `libhysteria.so` binary
- * extracted into `applicationInfo.nativeLibraryDir`:
- * 1. Writes `zivpn_client.json` in `cacheDir` with server, obfs, auth_str, insecure,
- *    bandwidth caps (100 Mbps up/down), and local SOCKS5 listener on `127.0.0.1:10808`.
- * 2. Executes `${applicationInfo.nativeLibraryDir}/libhysteria.so client -c <config>`.
+ * Manages ZiVPN UDP (`zahidbd2/udp-zivpn` / Hysteria v1.3.5) tunnels using the native
+ * `libhysteria.so` binary extracted into `applicationInfo.nativeLibraryDir`:
+ * 1. Writes `zivpn_client.json` in `cacheDir` in official ZiVPN UDP format:
+ *    - `server`: `IP:port` or port-hopping range `IP:6000-19999` (uses pre-resolved IP so Go's
+ *      static `GOOS=linux` binary never fails `/etc/resolv.conf` DNS lookups on Android)
+ *    - `protocol`: `"udp"`
+ *    - `obfs`: user-supplied obfs string (omitted if blank)
+ *    - `auth_str`: password
+ *    - `insecure`: `true`
+ *    - `up_mbps` / `down_mbps`: `100`
+ *    - `socks5`: `{ "listen": "127.0.0.1:10808", "disable_udp": false }`
+ * 2. Executes `${applicationInfo.nativeLibraryDir}/libhysteria.so client -c <config>` with
+ *    Android-safe `HOME`, `TMPDIR`, and `SSL_CERT_DIR` environment variables.
  * 3. Streams process output (stdout + stderr) into [VpnRuntimeState] Developer Logs.
  * 4. Provides VPS IP resolution & IPv4 CIDR exclusion helpers so VPN TUN never loops
  *    ZiVPN UDP packets back into `tun0`.
@@ -40,34 +48,27 @@ class ZiVpnTunnelManager(private val vpnService: VpnService) {
     fun start(node: ServerNode, preResolvedIp: String? = null) {
         stop()
 
-        val cleanHost = node.host.trim()
-        if (cleanHost.isBlank()) {
+        val endpoint = parseEndpoint(node.host, node.portRange, node.port)
+        if (endpoint.cleanHost.isBlank()) {
             throw IllegalArgumentException("Server IP / Host is required for ZiVPN UDP")
         }
 
-        val portSpec = normalizePortSpec(node.portRange?.takeIf { it.isNotBlank() } ?: node.port.toString()).second
         val password = node.password?.trim().orEmpty()
         if (password.isBlank()) {
             throw IllegalArgumentException("Password (auth_str) is required for ZiVPN UDP")
         }
-        val obfs = node.obfs?.trim()?.takeIf { it.isNotBlank() } ?: DEFAULT_OBFS
+        val obfs = node.obfs?.trim()?.takeIf { it.isNotBlank() }
 
-        resolvedServerIp = preResolvedIp?.takeIf { it.isNotBlank() } ?: resolveServerIp(cleanHost)
+        val targetIp = preResolvedIp?.trim()?.takeIf { it.isNotBlank() }
+            ?: resolveServerIp(endpoint.cleanHost)
+        resolvedServerIp = targetIp
 
-        val binaryFile = File(vpnService.applicationInfo.nativeLibraryDir, HYSTERIA_BINARY_NAME)
-        if (!binaryFile.exists()) {
-            throw IllegalStateException(
-                "$HYSTERIA_BINARY_NAME not found in ${vpnService.applicationInfo.nativeLibraryDir}. " +
-                    "Build APK with ZiVPN Hysteria download step enabled."
-            )
-        }
-        if (!binaryFile.canExecute()) {
-            binaryFile.setExecutable(true, false)
-        }
+        val serverHostForConfig = targetIp ?: endpoint.cleanHost
+        val binaryFile = resolveHysteriaBinary(vpnService.applicationInfo.nativeLibraryDir)
 
         val configFile = writeClientConfig(
-            host = cleanHost,
-            portSpec = portSpec,
+            serverHost = serverHostForConfig,
+            portSpec = endpoint.portSpec,
             obfs = obfs,
             password = password
         )
@@ -79,14 +80,27 @@ class ZiVpnTunnelManager(private val vpnService: VpnService) {
             configFile.absolutePath
         )
 
+        val obfsLog = obfs ?: "(omitted)"
         VpnRuntimeState.appendLog(
             "ZIVPN",
-            "Starting $HYSTERIA_BINARY_NAME client -c ${configFile.name} (server=$cleanHost:$portSpec, obfs=$obfs)"
+            "Starting $HYSTERIA_BINARY_NAME client -c ${configFile.name} (server=${formatServerAddress(serverHostForConfig, endpoint.portSpec)}, protocol=udp, obfs=$obfsLog)"
         )
 
-        val process = ProcessBuilder(cmd)
-            .redirectErrorStream(true)
-            .start()
+        val process = try {
+            ProcessBuilder(cmd)
+                .directory(vpnService.cacheDir)
+                .redirectErrorStream(true)
+                .apply {
+                    configureAndroidGoEnv(environment(), vpnService.cacheDir)
+                }
+                .start()
+        } catch (t: Throwable) {
+            val abis = Build.SUPPORTED_ABIS.joinToString(",")
+            throw IllegalStateException(
+                "Failed to execute $HYSTERIA_BINARY_NAME (${binaryFile.absolutePath}, size=${binaryFile.length()}B, canExec=${binaryFile.canExecute()}, abis=[$abis]): ${t.javaClass.simpleName}: ${t.message}",
+                t
+            )
+        }
         hysteriaProcess = process
         running.set(true)
 
@@ -120,41 +134,37 @@ class ZiVpnTunnelManager(private val vpnService: VpnService) {
     }
 
     private fun writeClientConfig(
-        host: String,
+        serverHost: String,
         portSpec: String,
-        obfs: String,
+        obfs: String?,
         password: String
     ): File {
         vpnService.cacheDir.mkdirs()
-        val formattedServer = if (host.contains(':') && !host.startsWith("[")) {
-            "[$host]:$portSpec"
-        } else {
-            "$host:$portSpec"
-        }
-
-        val json = JsonObject().apply {
-            addProperty("server", formattedServer)
-            addProperty("obfs", obfs)
-            addProperty("auth_str", password)
-            addProperty("insecure", true)
-            addProperty("up_mbps", DEFAULT_UP_MBPS)
-            addProperty("down_mbps", DEFAULT_DOWN_MBPS)
-            add("socks5", JsonObject().apply {
-                addProperty(
-                    "listen",
-                    "${ConfigGenerator.LOCAL_SOCKS_HOST}:${ConfigGenerator.LOCAL_SOCKS_PORT}"
-                )
-            })
-        }
+        val json = buildClientConfigJson(
+            serverHost = serverHost,
+            portSpec = portSpec,
+            obfs = obfs,
+            password = password,
+            listenHost = ConfigGenerator.LOCAL_SOCKS_HOST,
+            listenPort = ConfigGenerator.LOCAL_SOCKS_PORT
+        )
 
         val configFile = File(vpnService.cacheDir, CONFIG_FILE_NAME)
         configFile.writeText(json.toString(), Charsets.UTF_8)
-        VpnRuntimeState.appendLog("ZIVPN", "Generated $CONFIG_FILE_NAME in cacheDir")
+        try {
+            configFile.setReadable(true, false)
+        } catch (_: Throwable) {
+        }
+
+        val redacted = json.deepCopy().apply {
+            addProperty("auth_str", "***")
+        }
+        VpnRuntimeState.appendLog("ZIVPN", "Generated $CONFIG_FILE_NAME: $redacted")
         return configFile
     }
 
     private fun waitForSocksListener(process: Process, recentOutput: StringBuilder) {
-        repeat(65) {
+        repeat(80) {
             if (!process.isAlive) {
                 val exitCode = try {
                     process.exitValue()
@@ -215,6 +225,12 @@ class ZiVpnTunnelManager(private val vpnService: VpnService) {
         logThread = null
     }
 
+    data class ZiVpnEndpoint(
+        val cleanHost: String,
+        val primaryPort: Int,
+        val portSpec: String
+    )
+
     companion object {
         const val HYSTERIA_BINARY_NAME = "libhysteria.so"
         const val CONFIG_FILE_NAME = "zivpn_client.json"
@@ -225,37 +241,174 @@ class ZiVpnTunnelManager(private val vpnService: VpnService) {
         const val DEFAULT_DOWN_MBPS = 100
 
         /**
-         * Parses a single port (`"5667"`) or range (`"6000-19999"`) into `(primaryPort, normalizedSpec)`.
+         * Resolves and verifies `libhysteria.so` inside `applicationInfo.nativeLibraryDir`.
+         */
+        fun resolveHysteriaBinary(nativeLibDir: String?): File {
+            val dir = nativeLibDir?.takeIf { it.isNotBlank() }
+                ?: throw IllegalStateException("Android nativeLibraryDir is unavailable for $HYSTERIA_BINARY_NAME")
+            val binaryFile = File(dir, HYSTERIA_BINARY_NAME)
+            if (!binaryFile.exists() || binaryFile.length() == 0L) {
+                val abis = Build.SUPPORTED_ABIS.joinToString(",")
+                throw IllegalStateException(
+                    "$HYSTERIA_BINARY_NAME is missing from $dir (abis=[$abis]). " +
+                        "Rebuild the APK via GitHub Actions with jniLibs packaging enabled."
+                )
+            }
+            if (!binaryFile.canExecute()) {
+                try {
+                    binaryFile.setExecutable(true, false)
+                } catch (_: Throwable) {
+                }
+            }
+            return binaryFile
+        }
+
+        /**
+         * Configures Android-safe environment variables for statically linked Go (`GOOS=linux`) binaries.
+         */
+        fun configureAndroidGoEnv(env: MutableMap<String, String>, cacheDir: File) {
+            cacheDir.mkdirs()
+            env["HOME"] = cacheDir.absolutePath
+            env["TMPDIR"] = cacheDir.absolutePath
+            env["SSL_CERT_DIR"] = "/system/etc/security/cacerts"
+        }
+
+        /**
+         * Formats `host:portSpec`, bracketing bare IPv6 literals automatically.
+         */
+        fun formatServerAddress(host: String, portSpec: String): String {
+            val clean = host.trim().trimStart('[').trimEnd(']')
+            return if (clean.contains(':')) {
+                "[$clean]:$portSpec"
+            } else {
+                "$clean:$portSpec"
+            }
+        }
+
+        /**
+         * Builds the official ZiVPN UDP (Hysteria v1.3.5) client JSON configuration.
+         * Omits `"obfs"` when blank so servers without obfuscation complete the handshake cleanly.
+         */
+        fun buildClientConfigJson(
+            serverHost: String,
+            portSpec: String,
+            obfs: String?,
+            password: String,
+            listenHost: String = ConfigGenerator.LOCAL_SOCKS_HOST,
+            listenPort: Int = ConfigGenerator.LOCAL_SOCKS_PORT
+        ): JsonObject {
+            val cleanObfs = obfs?.trim()?.takeIf { it.isNotBlank() }
+            return JsonObject().apply {
+                addProperty("server", formatServerAddress(serverHost, portSpec))
+                addProperty("protocol", "udp")
+                if (cleanObfs != null) {
+                    addProperty("obfs", cleanObfs)
+                }
+                addProperty("auth_str", password.trim())
+                addProperty("insecure", true)
+                addProperty("up_mbps", DEFAULT_UP_MBPS)
+                addProperty("down_mbps", DEFAULT_DOWN_MBPS)
+                add("socks5", JsonObject().apply {
+                    addProperty("listen", "$listenHost:$listenPort")
+                    addProperty("disable_udp", false)
+                })
+            }
+        }
+
+        /**
+         * Parses host + optional portRange/port (including embedded `IP:6000-19999` or `[IPv6]:6000-19999`).
+         */
+        fun parseEndpoint(
+            rawHost: String,
+            rawPortRange: String? = null,
+            fallbackPort: Int = DEFAULT_PORT
+        ): ZiVpnEndpoint {
+            var host = rawHost.trim()
+            var embeddedPortSpec: String? = null
+
+            if (host.startsWith("[")) {
+                val closeIdx = host.indexOf(']')
+                if (closeIdx > 0) {
+                    val after = host.substring(closeIdx + 1).trim()
+                    host = host.substring(1, closeIdx).trim()
+                    if (after.startsWith(":") && after.length > 1) {
+                        embeddedPortSpec = after.substring(1).trim()
+                    }
+                }
+            } else {
+                val firstColon = host.indexOf(':')
+                val lastColon = host.lastIndexOf(':')
+                if (firstColon > 0 && firstColon == lastColon) {
+                    val maybeSpec = host.substring(lastColon + 1).trim()
+                    if (isValidPortSpec(maybeSpec)) {
+                        embeddedPortSpec = maybeSpec
+                        host = host.substring(0, lastColon).trim()
+                    }
+                }
+            }
+
+            val rawSpec = rawPortRange?.trim()?.takeIf { it.isNotBlank() }
+                ?: embeddedPortSpec?.takeIf { it.isNotBlank() }
+                ?: if (fallbackPort in 1..65535) fallbackPort.toString() else DEFAULT_PORT.toString()
+            val (primaryPort, normalizedSpec) = normalizePortSpec(rawSpec)
+            return ZiVpnEndpoint(
+                cleanHost = host,
+                primaryPort = primaryPort,
+                portSpec = normalizedSpec
+            )
+        }
+
+        /**
+         * Parses a single port (`"5667"`), port-hopping range (`"6000-19999"` or `"6000:19999"`),
+         * or comma-separated multi-port list (`"5667,6000-19999"`) into `(primaryPort, normalizedSpec)`.
          */
         fun normalizePortSpec(raw: String?): Pair<Int, String> {
             val clean = raw?.trim().orEmpty()
             if (clean.isBlank()) return DEFAULT_PORT to DEFAULT_PORT.toString()
-            if (clean.contains('-')) {
-                val parts = clean.split('-', limit = 2)
-                val start = parts[0].trim().toIntOrNull()
-                val end = parts[1].trim().toIntOrNull()
-                if (start != null && end != null && start in 1..65535 && end in 1..65535 && start <= end) {
-                    return start to "$start-$end"
+            val segments = clean.split(',').mapNotNull { seg ->
+                val token = seg.trim().replace(':', '-')
+                if (token.isBlank()) return@mapNotNull null
+                if (token.contains('-')) {
+                    val parts = token.split('-', limit = 2)
+                    val start = parts[0].trim().toIntOrNull()
+                    val end = parts[1].trim().toIntOrNull()
+                    if (start != null && end != null && start in 1..65535 && end in 1..65535 && start <= end) {
+                        start to "$start-$end"
+                    } else {
+                        null
+                    }
+                } else {
+                    val single = token.toIntOrNull()
+                    if (single != null && single in 1..65535) {
+                        single to single.toString()
+                    } else {
+                        null
+                    }
                 }
             }
-            val single = clean.toIntOrNull()
-            if (single != null && single in 1..65535) {
-                return single to single.toString()
-            }
-            return DEFAULT_PORT to DEFAULT_PORT.toString()
+            if (segments.isEmpty()) return DEFAULT_PORT to DEFAULT_PORT.toString()
+            return segments.first().first to segments.joinToString(",") { it.second }
         }
 
         fun isValidPortSpec(raw: String?): Boolean {
             val clean = raw?.trim().orEmpty()
             if (clean.isBlank()) return false
-            if (clean.contains('-')) {
-                val parts = clean.split('-', limit = 2)
-                val start = parts[0].trim().toIntOrNull() ?: return false
-                val end = parts[1].trim().toIntOrNull() ?: return false
-                return start in 1..65535 && end in 1..65535 && start <= end
+            val partsList = clean.split(',')
+            if (partsList.isEmpty()) return false
+            return partsList.all { rawSeg ->
+                val token = rawSeg.trim().replace(':', '-')
+                if (token.isBlank()) {
+                    false
+                } else if (token.contains('-')) {
+                    val parts = token.split('-', limit = 2)
+                    val start = parts[0].trim().toIntOrNull() ?: return@all false
+                    val end = parts[1].trim().toIntOrNull() ?: return@all false
+                    start in 1..65535 && end in 1..65535 && start <= end
+                } else {
+                    val single = token.toIntOrNull() ?: return@all false
+                    single in 1..65535
+                }
             }
-            val single = clean.toIntOrNull() ?: return false
-            return single in 1..65535
         }
 
         /**

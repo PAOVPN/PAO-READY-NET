@@ -117,23 +117,30 @@ jobs:
 
       - name: Build libhysteria.so (ZiVPN UDP Client) from source
         run: |
-          mkdir -p app/src/main/jniLibs/arm64-v8a app/src/main/jniLibs/armeabi-v7a
+          set -euo pipefail
           rm -rf hysteria-src
           git clone --depth 1 --branch v1.3.5 https://github.com/apernet/hysteria.git hysteria-src
           cd hysteria-src
 
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" \
-            -o ../app/src/main/jniLibs/arm64-v8a/libhysteria.so ./app/cmd
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -ldflags="-s -w" \
-            -o ../app/src/main/jniLibs/armeabi-v7a/libhysteria.so ./app/cmd
+          build_hysteria() {
+            local ABI="$1"
+            local GOARCH="$2"
+            local GOARM_ENV="$3"
+            local OUT_DIR="$GITHUB_WORKSPACE/app/src/main/jniLibs/$ABI"
+            mkdir -p "$OUT_DIR"
+            echo "Building libhysteria.so for $ABI (GOARCH=$GOARCH GOARM=$GOARM_ENV)..."
+            CGO_ENABLED=0 GOOS=linux GOARCH="$GOARCH" GOARM="$GOARM_ENV" \
+              go build -trimpath -ldflags="-s -w" -o "$OUT_DIR/libhysteria.so" ./app/cmd
+            chmod 755 "$OUT_DIR/libhysteria.so"
+            test -s "$OUT_DIR/libhysteria.so"
+            ls -lh "$OUT_DIR/libhysteria.so"
+            file "$OUT_DIR/libhysteria.so" || true
+          }
 
-          chmod +x ../app/src/main/jniLibs/arm64-v8a/libhysteria.so \
-            ../app/src/main/jniLibs/armeabi-v7a/libhysteria.so
-
-          ls -lh ../app/src/main/jniLibs/arm64-v8a/libhysteria.so \
-            ../app/src/main/jniLibs/armeabi-v7a/libhysteria.so
-          file ../app/src/main/jniLibs/arm64-v8a/libhysteria.so \
-            ../app/src/main/jniLibs/armeabi-v7a/libhysteria.so || true
+          build_hysteria "arm64-v8a" "arm64" ""
+          build_hysteria "armeabi-v7a" "arm" "7"
+          build_hysteria "x86_64" "amd64" ""
+          build_hysteria "x86" "386" ""
 
           cd ..
           rm -rf hysteria-src

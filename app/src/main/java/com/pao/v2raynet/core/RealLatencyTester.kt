@@ -669,53 +669,40 @@ object RealLatencyTester {
         node: ServerNode,
         physicalNetwork: Network?
     ): Int {
-        val cleanHost = node.host.trim()
+        val endpoint = ZiVpnTunnelManager.parseEndpoint(node.host, node.portRange, node.port)
         val password = node.password?.trim().orEmpty()
-        if (cleanHost.isBlank() || password.isBlank()) return 0
+        if (endpoint.cleanHost.isBlank() || password.isBlank()) return 0
 
-        val binaryFile = File(context.applicationInfo.nativeLibraryDir, ZiVpnTunnelManager.HYSTERIA_BINARY_NAME)
-        if (!binaryFile.exists()) return 0
-        if (!binaryFile.canExecute()) {
-            try { binaryFile.setExecutable(true, false) } catch (_: Throwable) {}
+        val binaryFile = try {
+            ZiVpnTunnelManager.resolveHysteriaBinary(context.applicationInfo.nativeLibraryDir)
+        } catch (_: Throwable) {
+            return 0
         }
 
         val resolvedIp = if (physicalNetwork != null) {
             try {
-                val addrs = physicalNetwork.getAllByName(cleanHost)
+                val addrs = physicalNetwork.getAllByName(endpoint.cleanHost)
                 addrs.firstOrNull { it is Inet4Address }?.hostAddress
                     ?: addrs.firstOrNull()?.hostAddress
-                    ?: cleanHost
+                    ?: endpoint.cleanHost
             } catch (_: Throwable) {
-                ZiVpnTunnelManager.resolveServerIp(cleanHost) ?: cleanHost
+                ZiVpnTunnelManager.resolveServerIp(endpoint.cleanHost) ?: endpoint.cleanHost
             }
         } else {
-            ZiVpnTunnelManager.resolveServerIp(cleanHost) ?: cleanHost
+            ZiVpnTunnelManager.resolveServerIp(endpoint.cleanHost) ?: endpoint.cleanHost
         }
 
-        val portSpec = ZiVpnTunnelManager.normalizePortSpec(
-            node.portRange?.takeIf { it.isNotBlank() } ?: node.port.toString()
-        ).second
-        val obfs = node.obfs?.trim()?.takeIf { it.isNotBlank() } ?: ZiVpnTunnelManager.DEFAULT_OBFS
+        val obfs = node.obfs?.trim()?.takeIf { it.isNotBlank() }
         val freePort = findFreeLocalPort() ?: return 0
 
-        val targetHost = resolvedIp.ifBlank { cleanHost }
-        val formattedServer = if (targetHost.contains(':') && !targetHost.startsWith("[")) {
-            "[$targetHost]:$portSpec"
-        } else {
-            "$targetHost:$portSpec"
-        }
-
-        val configJson = JsonObject().apply {
-            addProperty("server", formattedServer)
-            addProperty("obfs", obfs)
-            addProperty("auth_str", password)
-            addProperty("insecure", true)
-            addProperty("up_mbps", ZiVpnTunnelManager.DEFAULT_UP_MBPS)
-            addProperty("down_mbps", ZiVpnTunnelManager.DEFAULT_DOWN_MBPS)
-            add("socks5", JsonObject().apply {
-                addProperty("listen", "$LOCALHOST:$freePort")
-            })
-        }
+        val configJson = ZiVpnTunnelManager.buildClientConfigJson(
+            serverHost = resolvedIp.ifBlank { endpoint.cleanHost },
+            portSpec = endpoint.portSpec,
+            obfs = obfs,
+            password = password,
+            listenHost = LOCALHOST,
+            listenPort = freePort
+        )
 
         context.cacheDir.mkdirs()
         val tempConfig = File(context.cacheDir, "zivpn_ping_${UUID.randomUUID()}.json")
@@ -728,13 +715,19 @@ object RealLatencyTester {
 
         return try {
             tempConfig.writeText(configJson.toString(), Charsets.UTF_8)
+            try { tempConfig.setReadable(true, false) } catch (_: Throwable) {}
             val proc = ProcessBuilder(
                 listOf(binaryFile.absolutePath, "client", "-c", tempConfig.absolutePath)
-            ).redirectErrorStream(true).start()
+            ).directory(context.cacheDir)
+                .redirectErrorStream(true)
+                .apply {
+                    ZiVpnTunnelManager.configureAndroidGoEnv(environment(), context.cacheDir)
+                }
+                .start()
             process = proc
             drainThread = drainProcessOutput(proc)
 
-            val listenBudget = remainingMs(deadlineMs).coerceAtMost(3000)
+            val listenBudget = remainingMs(deadlineMs).coerceAtMost(3500)
             if (!waitForLocalPort(LOCALHOST, freePort, listenBudget, proc)) {
                 return 0
             }

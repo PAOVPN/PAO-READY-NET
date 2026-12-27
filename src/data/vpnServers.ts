@@ -227,39 +227,50 @@ function normalizeProtocolKey(rawProto?: string): JsonProtocolKey | null {
 export function normalizeZiVpnPortSpec(raw?: string): { primaryPort: number; spec: string; isRange: boolean } {
   const clean = (raw || '').trim();
   if (!clean) return { primaryPort: 5667, spec: '5667', isRange: false };
-  if (clean.includes('-')) {
-    const [a, b] = clean.split('-');
-    const start = Number(a.trim());
-    const end = Number(b.trim());
-    if (
-      Number.isInteger(start) &&
-      Number.isInteger(end) &&
-      start >= 1 &&
-      end <= 65535 &&
-      start <= end
-    ) {
-      return { primaryPort: start, spec: `${start}-${end}`, isRange: true };
+  const segments: Array<{ start: number; text: string; isRange: boolean }> = [];
+  for (const rawSeg of clean.split(',')) {
+    const token = rawSeg.trim().replace(/:/g, '-');
+    if (!token) continue;
+    if (token.includes('-')) {
+      const [a, b] = token.split('-');
+      const start = Number(a.trim());
+      const end = Number(b.trim());
+      if (Number.isInteger(start) && Number.isInteger(end) && start >= 1 && end <= 65535 && start <= end) {
+        segments.push({ start, text: `${start}-${end}`, isRange: true });
+      }
+    } else {
+      const single = Number(token);
+      if (Number.isInteger(single) && single >= 1 && single <= 65535) {
+        segments.push({ start: single, text: String(single), isRange: false });
+      }
     }
   }
-  const single = Number(clean);
-  if (Number.isInteger(single) && single >= 1 && single <= 65535) {
-    return { primaryPort: single, spec: String(single), isRange: false };
-  }
-  return { primaryPort: 5667, spec: '5667', isRange: false };
+  if (segments.length === 0) return { primaryPort: 5667, spec: '5667', isRange: false };
+  return {
+    primaryPort: segments[0].start,
+    spec: segments.map((s) => s.text).join(','),
+    isRange: segments.some((s) => s.isRange) || segments.length > 1,
+  };
 }
 
 export function isValidZiVpnPortSpec(raw?: string): boolean {
   const clean = (raw || '').trim();
   if (!clean) return false;
-  if (clean.includes('-')) {
-    const parts = clean.split('-');
-    if (parts.length !== 2) return false;
-    const start = Number(parts[0].trim());
-    const end = Number(parts[1].trim());
-    return Number.isInteger(start) && Number.isInteger(end) && start >= 1 && end <= 65535 && start <= end;
-  }
-  const single = Number(clean);
-  return Number.isInteger(single) && single >= 1 && single <= 65535;
+  const partsList = clean.split(',');
+  if (partsList.length === 0) return false;
+  return partsList.every((rawSeg) => {
+    const token = rawSeg.trim().replace(/:/g, '-');
+    if (!token) return false;
+    if (token.includes('-')) {
+      const parts = token.split('-');
+      if (parts.length !== 2) return false;
+      const start = Number(parts[0].trim());
+      const end = Number(parts[1].trim());
+      return Number.isInteger(start) && Number.isInteger(end) && start >= 1 && end <= 65535 && start <= end;
+    }
+    const single = Number(token);
+    return Number.isInteger(single) && single >= 1 && single <= 65535;
+  });
 }
 
 export function normalizeSlowDnsMode(rawMode?: string, rawResolver = ''): 'udp' | 'doh' | 'dot' {
@@ -481,10 +492,10 @@ export function mapRemotePayloadToServers(
       if (!host) return [];
       const rawSpec = (item.portRange || item.ports || item.port_range || (item.port ? String(item.port) : '5667')).trim();
       const { primaryPort, spec, isRange } = normalizeZiVpnPortSpec(rawSpec);
-      const obfs = (item.obfs || item.obfsPassword || item.obfuscation || 'zivpn').trim() || 'zivpn';
+      const obfs = (item.obfs || item.obfsPassword || item.obfuscation || '').trim() || undefined;
       const resolvedName = item.name || `ZiVPN ${host}`;
       const code = detectCountryCode(resolvedName, host, item.countryCode);
-      const subtitleText = item.info || `ZiVPN UDP • :${spec} • obfs=${obfs}`;
+      const subtitleText = item.info || `ZiVPN UDP • :${spec}${obfs ? ` • obfs=${obfs}` : ''}`;
       return [
         {
           id: item.id || `${isCustom ? 'custom' : key}-${code || 'un'}-${Date.now()}-${idx}`,
@@ -850,11 +861,12 @@ export function exportStandardShareUri(node: ServerNode): string {
     case 'zivpn': {
       const pass = enc(node.password || '');
       const portSpec = node.portRange || String(node.port || 5667);
-      const obfs = node.obfs || 'zivpn';
+      const obfs = (node.obfs || '').trim();
       const p = new URLSearchParams();
-      p.set('obfs', obfs);
-      if (portSpec.includes('-')) p.set('ports', portSpec);
-      return `zivpn://${pass}@${node.host}:${node.port}?${p.toString()}#${enc(node.name)}`;
+      if (obfs) p.set('obfs', obfs);
+      if (portSpec.includes('-') || portSpec.includes(',')) p.set('ports', portSpec);
+      const qs = p.toString();
+      return `zivpn://${pass}@${node.host}:${node.port}${qs ? `?${qs}` : ''}#${enc(node.name)}`;
     }
   }
 }
@@ -1690,9 +1702,10 @@ export function parseShareUri(
       if (!password) {
         return { ok: false, error: 'Missing password (auth_str) in zivpn:// URI' };
       }
-      const obfs = (params.get('obfs') || params.get('obfsParam') || 'zivpn').trim() || 'zivpn';
+      const obfs = (params.get('obfs') || params.get('obfsParam') || '').trim() || undefined;
       const remark = fragment || `ZiVPN ${cleanHost}`;
       const country = inferCountryCode(remark, cleanHost);
+      const sub = `ZiVPN UDP • :${spec}${obfs ? ` • obfs=${obfs}` : ''}`;
       return {
         ok: true,
         node: {
@@ -1708,8 +1721,8 @@ export function parseShareUri(
           host: cleanHost,
           password,
           obfs,
-          subtitle: `ZiVPN UDP • :${spec} • obfs=${obfs}`,
-          info: `ZiVPN UDP • :${spec} • obfs=${obfs}`,
+          subtitle: sub,
+          info: sub,
           pingMs: 0,
           isProtected: false,
           isCustom: true,

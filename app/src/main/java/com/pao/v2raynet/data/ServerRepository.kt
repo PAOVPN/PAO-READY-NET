@@ -872,14 +872,15 @@ class ServerRepository(context: Context) {
             }
 
             if (proto == VpnProtocol.ZIVPN) {
-                val cleanHost = host.trim()
+                val endpoint = ZiVpnTunnelManager.parseEndpoint(host, portRange, port)
+                val cleanHost = endpoint.cleanHost
                 if (cleanHost.isBlank()) return null
-                val rawPortSpec = portRange?.trim()?.takeIf { it.isNotBlank() }
-                    ?: if (port in 1..65535) port.toString() else ZiVpnTunnelManager.DEFAULT_PORT.toString()
-                val (primaryPort, normalizedSpec) = ZiVpnTunnelManager.normalizePortSpec(rawPortSpec)
-                val cleanObfs = obfs?.trim()?.takeIf { it.isNotBlank() } ?: ZiVpnTunnelManager.DEFAULT_OBFS
+                val primaryPort = endpoint.primaryPort
+                val normalizedSpec = endpoint.portSpec
+                val cleanObfs = obfs?.trim()?.takeIf { it.isNotBlank() }
                 val code = detectCountryCode(name, cleanHost, countryCode)
-                val defaultSub = "ZiVPN UDP • :$normalizedSpec • obfs=$cleanObfs"
+                val obfsLabel = if (cleanObfs != null) " • obfs=$cleanObfs" else ""
+                val defaultSub = "ZiVPN UDP • :$normalizedSpec$obfsLabel"
 
                 return ServerNode(
                     id = id?.takeIf { it.isNotBlank() } ?: fallbackId,
@@ -889,7 +890,7 @@ class ServerRepository(context: Context) {
                     protocol = VpnProtocol.ZIVPN,
                     host = cleanHost,
                     port = primaryPort,
-                    portRange = if (normalizedSpec.contains('-')) normalizedSpec else null,
+                    portRange = if (normalizedSpec.contains('-') || normalizedSpec.contains(',')) normalizedSpec else null,
                     password = password,
                     obfs = cleanObfs,
                     subtitle = info.ifBlank { defaultSub },
@@ -1116,13 +1117,16 @@ class ServerRepository(context: Context) {
                 VpnProtocol.ZIVPN -> {
                     val pass = urlEncodeComponent(node.password.orEmpty())
                     val portSpec = node.portRange?.takeIf { it.isNotBlank() } ?: node.port.toString()
-                    val obfs = node.obfs?.takeIf { it.isNotBlank() } ?: ZiVpnTunnelManager.DEFAULT_OBFS
+                    val obfs = node.obfs?.trim()?.takeIf { it.isNotBlank() }
                     val params = mutableListOf<String>()
-                    params.add("obfs=${urlEncodeComponent(obfs)}")
-                    if (portSpec.contains('-')) {
+                    if (obfs != null) {
+                        params.add("obfs=${urlEncodeComponent(obfs)}")
+                    }
+                    if (portSpec.contains('-') || portSpec.contains(',')) {
                         params.add("ports=${urlEncodeComponent(portSpec)}")
                     }
-                    "zivpn://$pass@${node.host}:${node.port}?${params.joinToString("&")}#${urlEncodeComponent(node.name)}"
+                    val query = if (params.isNotEmpty()) "?${params.joinToString("&")}" else ""
+                    "zivpn://$pass@${node.host}:${node.port}$query#${urlEncodeComponent(node.name)}"
                 }
             }
         }
@@ -2038,9 +2042,9 @@ class ServerRepository(context: Context) {
                 ?: throw IllegalArgumentException("Missing password (auth_str) in zivpn:// URI")
             val obfs = params["obfs"]?.trim()?.takeIf { it.isNotBlank() }
                 ?: params["obfsParam"]?.trim()?.takeIf { it.isNotBlank() }
-                ?: ZiVpnTunnelManager.DEFAULT_OBFS
             val remark = parts.fragment ?: "ZiVPN $cleanHost"
             val country = inferCountryCode(remark, cleanHost)
+            val obfsLabel = if (obfs != null) " • obfs=$obfs" else ""
 
             return Result.success(
                 ServerNode(
@@ -2051,10 +2055,10 @@ class ServerRepository(context: Context) {
                     protocol = VpnProtocol.ZIVPN,
                     host = cleanHost,
                     port = primaryPort,
-                    portRange = if (normalizedSpec.contains('-')) normalizedSpec else null,
+                    portRange = if (normalizedSpec.contains('-') || normalizedSpec.contains(',')) normalizedSpec else null,
                     password = password,
                     obfs = obfs,
-                    subtitle = "ZiVPN UDP • :$normalizedSpec • obfs=$obfs",
+                    subtitle = "ZiVPN UDP • :$normalizedSpec$obfsLabel",
                     pingMs = 0,
                     isProtected = false,
                     isCustom = true

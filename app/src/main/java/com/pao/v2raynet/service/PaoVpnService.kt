@@ -272,14 +272,12 @@ class PaoVpnService : VpnService() {
                 // Step 1: Start local SOCKS5 proxy on 127.0.0.1:10808 (Xray-core, SSH WS, SlowDNS, or ZiVPN UDP)
                 when (node.protocol) {
                     VpnProtocol.ZIVPN -> {
-                        val portSpec = ZiVpnTunnelManager.normalizePortSpec(
-                            node.portRange?.takeIf { it.isNotBlank() } ?: node.port.toString()
-                        ).second
-                        val obfsDisplay = node.obfs?.takeIf { it.isNotBlank() } ?: ZiVpnTunnelManager.DEFAULT_OBFS
-                        excludeVpsIp = ZiVpnTunnelManager.resolveServerIp(node.host)
+                        val endpoint = ZiVpnTunnelManager.parseEndpoint(node.host, node.portRange, node.port)
+                        val obfsDisplay = node.obfs?.trim()?.takeIf { it.isNotBlank() } ?: "(none)"
+                        excludeVpsIp = ZiVpnTunnelManager.resolveServerIp(endpoint.cleanHost)
                         VpnRuntimeState.appendLog(
                             "ZIVPN",
-                            "[1/3] Starting ZiVPN UDP (${node.host}:$portSpec, obfs=$obfsDisplay, ip=${excludeVpsIp ?: "unresolved"}) -> 127.0.0.1:10808"
+                            "[1/3] Starting ZiVPN UDP (${ZiVpnTunnelManager.formatServerAddress(endpoint.cleanHost, endpoint.portSpec)}, protocol=udp, obfs=$obfsDisplay, ip=${excludeVpsIp ?: "unresolved"}) -> 127.0.0.1:10808"
                         )
                         val ziMgr = ZiVpnTunnelManager(this@PaoVpnService)
                         ziVpnTunnelManager = ziMgr
@@ -632,6 +630,7 @@ class PaoVpnService : VpnService() {
               udp: 'udp'
             misc:
               task-stack-size: 86016
+              connect-timeout: 5000
               log-file: 'null'
               log-level: warn
         """.trimIndent() + "\n"
