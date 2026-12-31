@@ -704,8 +704,8 @@ object RealLatencyTester {
             listenPort = freePort
         )
 
-        context.cacheDir.mkdirs()
-        val tempConfig = File(context.cacheDir, "zivpn_ping_${UUID.randomUUID()}.json")
+        context.filesDir.mkdirs()
+        val tempConfig = File(context.filesDir, "zivpn_ping_${UUID.randomUUID()}.json")
         val deadlineMs = System.currentTimeMillis() + TIMEOUT_MS
         var process: Process? = null
         var drainThread: Thread? = null
@@ -716,26 +716,19 @@ object RealLatencyTester {
         return try {
             tempConfig.writeText(configJson.toString(), Charsets.UTF_8)
             try { tempConfig.setReadable(true, false) } catch (_: Throwable) {}
-            val serverHostForConfig = resolvedIp.ifBlank { endpoint.cleanHost }
-            val effectivePortSpec = ZiVpnTunnelManager.resolveEffectivePortSpec(endpoint.portSpec)
-            val effectiveObfs = obfs ?: ZiVpnTunnelManager.DEFAULT_OBFS
-            val helpOutput = ZiVpnTunnelManager.probeHelpOutput(binaryFile, context.cacheDir)
+            val helpOutput = ZiVpnTunnelManager.probeHelpOutput(binaryFile, context.filesDir)
             val candidates = ZiVpnTunnelManager.buildCliCandidates(
                 binaryFile = binaryFile,
                 configFile = tempConfig,
-                serverAddress = ZiVpnTunnelManager.formatServerAddress(serverHostForConfig, effectivePortSpec),
-                password = password,
-                obfs = effectiveObfs,
-                listenAddress = "$LOCALHOST:$freePort",
                 helpOutput = helpOutput
             )
             var started = false
             for ((index, cmd) in candidates.withIndex()) {
                 val proc = ProcessBuilder(cmd)
-                    .directory(context.cacheDir)
+                    .directory(context.filesDir)
                     .redirectErrorStream(true)
                     .apply {
-                        ZiVpnTunnelManager.configureAndroidGoEnv(environment(), context.cacheDir)
+                        ZiVpnTunnelManager.configureAndroidGoEnv(environment(), context.filesDir)
                     }
                     .start()
                 process = proc

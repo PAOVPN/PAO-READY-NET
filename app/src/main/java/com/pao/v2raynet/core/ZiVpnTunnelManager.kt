@@ -93,7 +93,7 @@ class ZiVpnTunnelManager(private val vpnService: VpnService) {
             password = password
         )
 
-        val helpOutput = probeHelpOutput(binaryFile, vpnService.cacheDir)
+        val helpOutput = probeHelpOutput(binaryFile, vpnService.filesDir)
         lastHelpOutput = helpOutput
         if (helpOutput.isNotBlank()) {
             val helpSnippet = helpOutput
@@ -111,10 +111,6 @@ class ZiVpnTunnelManager(private val vpnService: VpnService) {
         val candidates = buildCliCandidates(
             binaryFile = binaryFile,
             configFile = configFile,
-            serverAddress = serverAddress,
-            password = password,
-            obfs = effectiveObfs,
-            listenAddress = listenAddress,
             helpOutput = helpOutput
         )
         val transcript = StringBuilder()
@@ -129,10 +125,10 @@ class ZiVpnTunnelManager(private val vpnService: VpnService) {
 
             val process = try {
                 ProcessBuilder(cmd)
-                    .directory(vpnService.cacheDir)
+                    .directory(vpnService.filesDir)
                     .redirectErrorStream(true)
                     .apply {
-                        configureAndroidGoEnv(environment(), vpnService.cacheDir)
+                        configureAndroidGoEnv(environment(), vpnService.filesDir)
                     }
                     .start()
             } catch (t: Throwable) {
@@ -231,7 +227,7 @@ class ZiVpnTunnelManager(private val vpnService: VpnService) {
         obfs: String?,
         password: String
     ): File {
-        vpnService.cacheDir.mkdirs()
+        vpnService.filesDir.mkdirs()
         val json = buildClientConfigJson(
             serverHost = serverHost,
             portSpec = portSpec,
@@ -241,7 +237,7 @@ class ZiVpnTunnelManager(private val vpnService: VpnService) {
             listenPort = ConfigGenerator.LOCAL_SOCKS_PORT
         )
 
-        val configFile = File(vpnService.cacheDir, CONFIG_FILE_NAME)
+        val configFile = File(vpnService.filesDir, CONFIG_FILE_NAME)
         configFile.writeText(json.toString(), Charsets.UTF_8)
         try {
             configFile.setReadable(true, false)
@@ -250,8 +246,9 @@ class ZiVpnTunnelManager(private val vpnService: VpnService) {
 
         val redacted = json.deepCopy().apply {
             addProperty("auth", "***")
+            addProperty("auth_str", "***")
         }
-        VpnRuntimeState.appendLog("ZIVPN", "Generated $CONFIG_FILE_NAME: $redacted")
+        VpnRuntimeState.appendLog("ZIVPN", "Generated ${configFile.absolutePath}: $redacted")
         return configFile
     }
 
@@ -508,20 +505,12 @@ class ZiVpnTunnelManager(private val vpnService: VpnService) {
         }
 
         /**
-         * Builds prioritized, deduplicated CLI invocations based on runtime `libhysteria.so -h`
-         * output. Strictly avoids unsupported `--server` flag:
-         * - If `-h` lists `-c` (or `--config`), launches JSON config mode with `zivpn_client.json`.
-         * - If `-h` lists `-s` (with `-k`/`-o`/`-l`), launches short CLI mode:
-         *   `libhysteria.so -s <IP>:6000-19999 -k <password> -o zivpn -l 127.0.0.1:10808`
-         * - Falls back through `-s`/`-k`/`-o`/`-l` and `-c`/`--config` syntaxes only.
+         * Builds prioritized, deduplicated Hysteria v1 / ZiVPN 1.5.0 config-mode invocations
+         * using `zivpn_client.json` (no `-s/-k/-o/-l` direct CLI flags).
          */
         fun buildCliCandidates(
             binaryFile: File,
             configFile: File,
-            serverAddress: String,
-            password: String,
-            obfs: String,
-            listenAddress: String,
             helpOutput: String = ""
         ): List<List<String>> {
             val bin = binaryFile.absolutePath
@@ -531,53 +520,30 @@ class ZiVpnTunnelManager(private val vpnService: VpnService) {
             if (helpOutput.isNotBlank()) {
                 val hasShortConfig = hasFlag(helpOutput, "-c")
                 val hasLongConfig = hasFlag(helpOutput, "--config")
-                val hasShortServer = hasFlag(helpOutput, "-s")
-                val hasShortKey = hasFlag(helpOutput, "-k")
-                val hasShortObfs = hasFlag(helpOutput, "-o")
-                val hasShortListen = hasFlag(helpOutput, "-l")
                 val hasClientSub = hasSubcommand(helpOutput, "client")
 
-                // Config mode (-c / --config) when listed in -h
-                if (hasShortConfig || hasLongConfig) {
-                    val cfgFlag = if (hasShortConfig) "-c" else "--config"
+                if (hasShortConfig) {
                     if (hasClientSub) {
-                        candidates.add(listOf(bin, "client", cfgFlag, cfg))
-                        candidates.add(listOf(bin, cfgFlag, cfg, "client"))
+                        candidates.add(listOf(bin, "client", "-c", cfg))
+                        candidates.add(listOf(bin, "-c", cfg, "client"))
                     }
-                    candidates.add(listOf(bin, cfgFlag, cfg))
+                    candidates.add(listOf(bin, "-c", cfg))
                 }
-
-                // Short CLI mode (-s / -k / -o / -l) when listed in -h (official libuz.so / udp-zivpn)
-                if (hasShortServer) {
-                    val shortArgs = mutableListOf(bin, "-s", serverAddress)
-                    if (hasShortKey) {
-                        shortArgs.add("-k")
-                        shortArgs.add(password)
-                    }
-                    if (hasShortObfs && obfs.isNotBlank()) {
-                        shortArgs.add("-o")
-                        shortArgs.add(obfs)
-                    }
-                    if (hasShortListen) {
-                        shortArgs.add("-l")
-                        shortArgs.add(listenAddress)
-                    }
-                    candidates.add(shortArgs)
+                if (hasLongConfig) {
                     if (hasClientSub) {
-                        val subShort = mutableListOf(bin, "client")
-                        subShort.addAll(shortArgs.drop(1))
-                        candidates.add(subShort)
+                        candidates.add(listOf(bin, "client", "--config", cfg))
+                        candidates.add(listOf(bin, "--config", cfg, "client"))
                     }
+                    candidates.add(listOf(bin, "--config", cfg))
                 }
             }
 
-            // Safe fallbacks (never uses unsupported --server)
-            candidates.add(
-                listOf(bin, "-s", serverAddress, "-k", password, "-o", obfs, "-l", listenAddress)
-            )
-            candidates.add(listOf(bin, "-c", cfg))
+            // Hysteria v1 / ZIVPN 1.5.0 standard config-mode invocations
             candidates.add(listOf(bin, "client", "-c", cfg))
             candidates.add(listOf(bin, "-c", cfg, "client"))
+            candidates.add(listOf(bin, "client", "--config", cfg))
+            candidates.add(listOf(bin, "--config", cfg, "client"))
+            candidates.add(listOf(bin, "-c", cfg))
             candidates.add(listOf(bin, "--config", cfg))
 
             return candidates.toList()
@@ -640,14 +606,19 @@ class ZiVpnTunnelManager(private val vpnService: VpnService) {
             return DEFAULT_PORT_RANGE
         }
 
+        const val DEFAULT_RECV_WINDOW_CONN = 131072
+        const val DEFAULT_RECV_WINDOW = 33554432
+
         /**
-         * Builds the strict minimal ZiVPN UDP (`zahidbd2/udp-zivpn`) JSON config with NO unknown
-         * fields that could fail strict Go JSON unmarshaling:
-         * - `server`: `"<IP>:6000-19999"` (defaults to `6000-19999` when blank or single port)
+         * Builds the exact Hysteria v1 / ZiVPN 1.5.0 client JSON configuration:
+         * - `server`: `"<IP>:6000-19999"`
+         * - `protocol`: `"udp"`
          * - `obfs`: `"zivpn"` (defaults to `"zivpn"` when blank)
-         * - `auth`: `"<password>"`
+         * - `auth` & `auth_str`: `"<password>"`
+         * - `up_mbps` / `down_mbps`: `100`
          * - `socks5`: `{ "listen": "127.0.0.1:10808" }`
          * - `insecure`: `true`
+         * - `recv_window_conn`: `131072`, `recv_window`: `33554432`
          */
         fun buildClientConfigJson(
             serverHost: String,
@@ -662,12 +633,18 @@ class ZiVpnTunnelManager(private val vpnService: VpnService) {
             val cleanPassword = password.trim()
             return JsonObject().apply {
                 addProperty("server", formatServerAddress(serverHost, effectivePortSpec))
+                addProperty("protocol", "udp")
                 addProperty("obfs", cleanObfs)
                 addProperty("auth", cleanPassword)
+                addProperty("auth_str", cleanPassword)
+                addProperty("up_mbps", DEFAULT_UP_MBPS)
+                addProperty("down_mbps", DEFAULT_DOWN_MBPS)
                 add("socks5", JsonObject().apply {
                     addProperty("listen", "$listenHost:$listenPort")
                 })
                 addProperty("insecure", true)
+                addProperty("recv_window_conn", DEFAULT_RECV_WINDOW_CONN)
+                addProperty("recv_window", DEFAULT_RECV_WINDOW)
             }
         }
 
