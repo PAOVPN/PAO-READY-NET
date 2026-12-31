@@ -147,7 +147,9 @@ function loadInitialRemoteBundle(customCount: number): CachedRemoteBundle {
     if (raw) {
       const parsed = JSON.parse(raw) as CachedRemoteBundle;
       if (parsed && Array.isArray(parsed.servers)) {
-        const filtered = parsed.servers.filter((s) => s && isSupportedProtocol(s.protocol));
+        const filtered = parsed.servers
+          .filter((s) => s && isSupportedProtocol(s.protocol))
+          .map((s) => ({ ...s, isCustom: false, isImportedVip: false }));
         if (filtered.length > 0) {
           return {
             ...parsed,
@@ -366,7 +368,7 @@ export function PaoVpnPhonePreview() {
       setNowTick(Date.now());
     }, 15_000);
     return () => window.clearInterval(id);
-  }, [selectedServer?.id, selectedServer?.expiresAt, selectedServer?.isVip, selectedServer?.name, selectedServer?.subtitle]);
+  }, [selectedServer?.id, selectedServer?.expiresAt, selectedServer?.isImportedVip]);
 
   // Real-time countdown & auto-disconnect for Free servers only
   useEffect(() => {
@@ -579,7 +581,13 @@ export function PaoVpnPhonePreview() {
       setVipImportError(res.error);
       return;
     }
-    saveCustomNodes(res.result.servers);
+    const vipServers = res.result.servers.map((n) => ({
+      ...n,
+      isImportedVip: true,
+      isCustom: true,
+      isProtected: true,
+    }));
+    saveCustomNodes(vipServers);
     setVipImportInput('');
     setVipImportError(null);
     showToast(`Imported ${res.result.servers.length} VIP server(s)`);

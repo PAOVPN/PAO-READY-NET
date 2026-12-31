@@ -99,7 +99,6 @@ data class RemoteServerItem(
     val info: String = "",
     val pingMs: Int = 0,
     val isProtected: Boolean = false,
-    val isVip: Boolean = false,
     val expiresAt: String? = null,
     val lockedDeviceId: String? = null
 )
@@ -147,7 +146,7 @@ data class ServerNode(
     val subtitle: String,
     val pingMs: Int = 0,
     val isProtected: Boolean = false,
-    val isVip: Boolean = false,
+    val isImportedVip: Boolean = false,
     val isCustom: Boolean = false,
     val expiresAt: String? = null,
     val adminNote: String? = null,
@@ -341,7 +340,7 @@ class ServerRepository(context: Context) {
                 if (parsed != null) {
                     return parsed.servers
                         .filter { @Suppress("SENSELESS_COMPARISON") (it.protocol != null && it.host.isNotBlank()) }
-                        .map { it.copy(isCustom = false) }
+                        .map { it.copy(isCustom = false, isImportedVip = false) }
                 }
             } catch (_: Exception) {
             }
@@ -361,7 +360,7 @@ class ServerRepository(context: Context) {
                 val parsed = gson.fromJson(rawBundle, CachedServerBundle::class.java)
                 val validRemote = parsed?.servers.orEmpty()
                     .filter { @Suppress("SENSELESS_COMPARISON") (it.protocol != null && it.host.isNotBlank()) }
-                    .map { it.copy(isCustom = false) }
+                    .map { it.copy(isCustom = false, isImportedVip = false) }
                 if (parsed != null && (validRemote.isNotEmpty() || customServers.isNotEmpty())) {
                     val syncedAt = parsed.updatedAt.ifBlank { getLastSyncedLabel() }
                     return parsed.copy(
@@ -531,8 +530,8 @@ class ServerRepository(context: Context) {
             return importVipConfig(trimmed, deviceId).map { vip ->
                 CachedServerBundle(
                     version = DEFAULT_VERSION,
-                    announcement = "Synced ${vip.servers.size} VIP server(s) from subscription",
-                    servers = vip.servers.map { it.copy(isCustom = false, isProtected = true) },
+                    announcement = "Synced ${vip.servers.size} server(s) from subscription",
+                    servers = vip.servers.map { it.copy(isCustom = false, isProtected = true, isImportedVip = false) },
                     updatedAt = ""
                 )
             }
@@ -557,6 +556,7 @@ class ServerRepository(context: Context) {
                                 res.onFailure { lastVipError = it }
                                 res.getOrDefault(emptyList())
                             }
+                            .map { it.copy(isCustom = false, isImportedVip = false) }
                         if (mapped.isEmpty() && lastVipError != null) {
                             return Result.failure(lastVipError!!)
                         }
@@ -585,6 +585,7 @@ class ServerRepository(context: Context) {
                             res.onFailure { lastVipError = it }
                             res.getOrDefault(emptyList())
                         }
+                        .map { it.copy(isCustom = false, isImportedVip = false) }
                     if (mapped.isEmpty() && lastVipError != null) {
                         return Result.failure(lastVipError!!)
                     }
@@ -612,7 +613,7 @@ class ServerRepository(context: Context) {
             CachedServerBundle(
                 version = "SUB",
                 announcement = "Synced ${nodes.size} servers from subscription feed",
-                servers = nodes.map { it.copy(isCustom = false) },
+                servers = nodes.map { it.copy(isCustom = false, isImportedVip = false) },
                 updatedAt = ""
             )
         }
@@ -693,8 +694,7 @@ class ServerRepository(context: Context) {
                         else -> "V2Ray • Protected"
                     },
                     pingMs = node.pingMs,
-                    isProtected = node.isProtected,
-                    isVip = isVipServer(node)
+                    isProtected = node.isProtected
                 )
             }
             val payload = RemoteServerResponse(
@@ -824,9 +824,7 @@ class ServerRepository(context: Context) {
                                 subtitle = resolvedSub,
                                 pingMs = if (pingMs > 0) pingMs else vipNode.pingMs,
                                 isProtected = true,
-                                isVip = isVip || vipNode.isVip ||
-                                    resolvedName.contains("VIP", ignoreCase = true) ||
-                                    resolvedSub.contains("VIP", ignoreCase = true),
+                                isImportedVip = false,
                                 isCustom = isCustom,
                                 expiresAt = itemExpiry ?: vipNode.expiresAt,
                                 lockedDeviceId = itemLockedDevice ?: vipNode.lockedDeviceId
@@ -858,9 +856,7 @@ class ServerRepository(context: Context) {
                             subtitle = resolvedSub,
                             pingMs = if (pingMs > 0) pingMs else parsed.pingMs,
                             isProtected = isProtected || parsed.isProtected,
-                            isVip = isVip || parsed.isVip ||
-                                resolvedName.contains("VIP", ignoreCase = true) ||
-                                resolvedSub.contains("VIP", ignoreCase = true),
+                            isImportedVip = false,
                             isCustom = isCustom,
                             expiresAt = expiresAt?.trim()?.takeIf { it.isNotBlank() } ?: parsed.expiresAt,
                             lockedDeviceId = lockedDeviceId?.trim()?.uppercase(Locale.US)?.takeIf { it.isNotBlank() }
@@ -913,10 +909,7 @@ class ServerRepository(context: Context) {
                     subtitle = info.ifBlank { defaultSub },
                     pingMs = pingMs,
                     isProtected = isProtected,
-                    isVip = isVip ||
-                        name.contains("VIP", ignoreCase = true) ||
-                        info.contains("VIP", ignoreCase = true) ||
-                        network?.contains("VIP", ignoreCase = true) == true,
+                    isImportedVip = false,
                     isCustom = isCustom,
                     expiresAt = expiresAt?.trim()?.takeIf { it.isNotBlank() },
                     lockedDeviceId = lockedDeviceId?.trim()?.uppercase(Locale.US)?.takeIf { it.isNotBlank() }
@@ -971,10 +964,7 @@ class ServerRepository(context: Context) {
                 subtitle = info.ifBlank { defaultSub },
                 pingMs = pingMs,
                 isProtected = isProtected,
-                isVip = isVip ||
-                    name.contains("VIP", ignoreCase = true) ||
-                    info.contains("VIP", ignoreCase = true) ||
-                    network?.contains("VIP", ignoreCase = true) == true,
+                isImportedVip = false,
                 isCustom = isCustom,
                 expiresAt = expiresAt?.trim()?.takeIf { it.isNotBlank() },
                 lockedDeviceId = lockedDeviceId?.trim()?.uppercase(Locale.US)?.takeIf { it.isNotBlank() }
@@ -1307,12 +1297,7 @@ class ServerRepository(context: Context) {
             return System.currentTimeMillis() > millis
         }
 
-        fun isVipServer(node: ServerNode?): Boolean {
-            if (node == null) return false
-            return node.isVip ||
-                node.name.contains("VIP", ignoreCase = true) ||
-                node.subtitle.contains("VIP", ignoreCase = true)
-        }
+        fun isVipServer(node: ServerNode?): Boolean = node?.isImportedVip == true
 
         fun formatRemainingTimeHms(remainingMs: Long): String {
             val totalSeconds = (remainingMs.coerceAtLeast(0L) / 1000L)

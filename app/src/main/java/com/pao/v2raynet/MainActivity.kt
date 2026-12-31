@@ -1181,11 +1181,14 @@ fun PaoV2RayApp() {
             onCopyDeviceId = { DeviceIdManager.copyDeviceId(context) },
             onDismiss = { showImportVipDialog = false },
             onImported = { importResult ->
-                repository.saveCustomServersBatch(importResult.servers)
+                val vipServers = importResult.servers.map {
+                    it.copy(isImportedVip = true, isCustom = true, isProtected = true)
+                }
+                repository.saveCustomServersBatch(vipServers)
                 val merged = repository.getMergedServers()
                 servers = merged
-                val firstNode = merged.firstOrNull { it.id == importResult.servers.first().id }
-                    ?: importResult.servers.first()
+                val firstNode = merged.firstOrNull { it.id == vipServers.first().id }
+                    ?: vipServers.first()
                 selectedServer = firstNode
                 repository.setSelectedServerId(firstNode.id)
                 showImportVipDialog = false

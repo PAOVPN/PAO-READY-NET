@@ -42,7 +42,7 @@ export interface ServerNode {
   allowInsecure?: boolean;
   info: string;
   isProtected: boolean;
-  isVip?: boolean;
+  isImportedVip?: boolean;
   isCustom?: boolean;
   expiresAt?: string;
   adminNote?: string;
@@ -100,7 +100,6 @@ export interface RemoteServerConfigPayload {
     info?: string;
     pingMs?: number;
     isProtected?: boolean;
-    isVip?: boolean;
     expiresAt?: string;
     lockedDeviceId?: string;
   }>;
@@ -305,12 +304,7 @@ export async function mapRemotePayloadToServersAsync(
           info: subtitleText,
           pingMs: item.pingMs ?? vipNode.pingMs,
           isProtected: true,
-          isVip: Boolean(
-            item.isVip ||
-              vipNode.isVip ||
-              /vip/i.test(resolvedName) ||
-              /vip/i.test(subtitleText)
-          ),
+          isImportedVip: false,
           isCustom,
           expiresAt: itemExpiry || vipNode.expiresAt,
           lockedDeviceId: itemLockedDevice || vipNode.lockedDeviceId,
@@ -361,12 +355,7 @@ export function mapRemotePayloadToServers(
           info: subtitleText,
           pingMs: item.pingMs ?? parsed.node.pingMs,
           isProtected: item.isProtected ?? parsed.node.isProtected,
-          isVip: Boolean(
-            item.isVip ||
-              parsed.node.isVip ||
-              /vip/i.test(resolvedName) ||
-              /vip/i.test(subtitleText)
-          ),
+          isImportedVip: false,
           isCustom,
           expiresAt: item.expiresAt?.trim() || parsed.node.expiresAt,
           lockedDeviceId: item.lockedDeviceId?.trim().toUpperCase() || parsed.node.lockedDeviceId,
@@ -417,12 +406,7 @@ export function mapRemotePayloadToServers(
           publicKey: pubKey,
           info: subtitleText,
           isProtected: item.isProtected ?? false,
-          isVip: Boolean(
-            item.isVip ||
-              /vip/i.test(resolvedName) ||
-              /vip/i.test(subtitleText) ||
-              /vip/i.test(item.network || '')
-          ),
+          isImportedVip: false,
           isCustom,
           expiresAt: item.expiresAt?.trim() || undefined,
           lockedDeviceId: item.lockedDeviceId?.trim().toUpperCase() || undefined,
@@ -480,12 +464,7 @@ export function mapRemotePayloadToServers(
         allowInsecure: item.allowInsecure ?? false,
         info: subtitleText,
         isProtected: item.isProtected ?? false,
-        isVip: Boolean(
-          item.isVip ||
-            /vip/i.test(resolvedName) ||
-            /vip/i.test(subtitleText) ||
-            /vip/i.test(item.network || '')
-        ),
+        isImportedVip: false,
         isCustom,
         expiresAt: item.expiresAt?.trim() || undefined,
         lockedDeviceId: item.lockedDeviceId?.trim().toUpperCase() || undefined,
@@ -597,13 +576,7 @@ export const INITIAL_FREE_TIME_MS = 3_600_000; // 1 hour
 export const FREE_TIME_BONUS_MS = 21_600_000; // +6 hours
 
 export function isVipServer(node?: ServerNode | null): boolean {
-  if (!node) return false;
-  return Boolean(
-    node.isVip ||
-      /vip/i.test(node.name || '') ||
-      /vip/i.test(node.subtitle || '') ||
-      /vip/i.test(node.info || '')
-  );
+  return Boolean(node?.isImportedVip);
 }
 
 export function formatRemainingTimeHms(remainingMs: number): string {
@@ -1890,9 +1863,14 @@ export async function parseSubscriptionPayloadAsync(
     return {
       ok: true,
       version: DEFAULT_VERSION,
-      announcement: `Synced ${vip.result.servers.length} VIP server(s) from subscription`,
+      announcement: `Synced ${vip.result.servers.length} server(s) from subscription`,
       updatedAt: formatSyncTimestamp(),
-      servers: vip.result.servers.map((n) => ({ ...n, isCustom: false, isProtected: true })),
+      servers: vip.result.servers.map((n) => ({
+        ...n,
+        isCustom: false,
+        isProtected: true,
+        isImportedVip: false,
+      })),
     };
   }
 
