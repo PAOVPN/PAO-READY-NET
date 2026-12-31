@@ -11,6 +11,7 @@ import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
+import android.os.SystemClock
 import android.system.Os
 import androidx.core.app.NotificationCompat
 import com.google.gson.Gson
@@ -25,6 +26,7 @@ import com.pao.v2raynet.core.SshWsTunnelManager
 import com.pao.v2raynet.core.TunnelState
 import com.pao.v2raynet.core.VpnRuntimeState
 import com.pao.v2raynet.data.ServerNode
+import com.pao.v2raynet.data.ServerRepository
 import com.pao.v2raynet.data.VpnProtocol
 import hev.htproxy.TProxyService
 import kotlinx.coroutines.CancellationException
@@ -55,6 +57,7 @@ class PaoVpnService : VpnService() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val gson = Gson()
+    private val serverRepository by lazy { ServerRepository(applicationContext) }
 
     private var vpnInterface: ParcelFileDescriptor? = null
     private var detachedTunFd: Int = -1
@@ -69,10 +72,12 @@ class PaoVpnService : VpnService() {
     private var statsJob: Job? = null
     private var reconnectJob: Job? = null
     private var latencyTestJob: Job? = null
+    private var freeTimerJob: Job? = null
 
     private var tunnelWakeLock: PowerManager.WakeLock? = null
 
     private var activeNode: ServerNode? = null
+    private var activeIsVip: Boolean = false
     private var activeBypassLan: Boolean = true
     private var activeMuxEnabled: Boolean = false
     private var activeWakeLockEnabled: Boolean = true
@@ -154,6 +159,27 @@ class PaoVpnService : VpnService() {
                     return START_NOT_STICKY
                 }
 
+                val isVipNode = ServerRepository.isVipServer(node)
+                if (!isVipNode) {
+                    val remainingMs = serverRepository.getFreeRemainingTimeMs()
+                    VpnRuntimeState.setFreeRemainingTimeMs(remainingMs)
+                    if (remainingMs <= 0L) {
+                        startForegroundCompat(
+                            buildNotification("PAO READY NET", "Free", "Time Expired")
+                        )
+                        VpnRuntimeState.appendLog(
+                            "WARN",
+                            "Free server time expired (00:00:00) — watch an ad to add +6 hours"
+                        )
+                        VpnRuntimeState.setConnectionError(
+                            "Free server time expired. Watch an ad to add +6 hours."
+                        )
+                        stopForegroundCompat()
+                        stopSelf()
+                        return START_NOT_STICKY
+                    }
+                }
+
                 userRequestedStop = false
                 wasSessionConnected = false
                 reconnectAttempts = 0
@@ -161,6 +187,7 @@ class PaoVpnService : VpnService() {
                 reconnectJob = null
 
                 activeNode = node
+                activeIsVip = isVipNode
                 VpnRuntimeState.setActiveServerId(node.id)
                 activeBypassLan = bypassLan
                 activeMuxEnabled = muxEnabled
@@ -409,6 +436,11 @@ class PaoVpnService : VpnService() {
                             node.protocol == VpnProtocol.SLOWDNS
                         )
                 )
+
+                // Start real-time Free server countdown in background (never for VIP servers)
+                if (!ServerRepository.isVipServer(node)) {
+                    startFreeServerCountdownMonitor()
+                }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
@@ -843,11 +875,61 @@ class PaoVpnService : VpnService() {
         }
     }
 
+    private fun startFreeServerCountdownMonitor() {
+        freeTimerJob?.cancel()
+        val initialRemaining = serverRepository.getFreeRemainingTimeMs()
+        VpnRuntimeState.setFreeRemainingTimeMs(initialRemaining)
+        if (initialRemaining <= 0L) {
+            VpnRuntimeState.appendLog("WARN", "Free server time expired — auto-disconnecting VPN")
+            VpnRuntimeState.setConnectionError("Free server time expired. Watch an ad to add +6 hours.")
+            stopAllTunnels(userInitiated = false, preserveError = true)
+            stopForegroundCompat()
+            stopSelf()
+            return
+        }
+
+        freeTimerJob = serviceScope.launch {
+            var lastTickElapsed = SystemClock.elapsedRealtime()
+            while (isActive && !userRequestedStop && !activeIsVip &&
+                VpnRuntimeState.tunnelState.value == TunnelState.CONNECTED
+            ) {
+                delay(1000L)
+                val nowElapsed = SystemClock.elapsedRealtime()
+                val deltaMs = (nowElapsed - lastTickElapsed).coerceIn(1000L, 10_000L)
+                lastTickElapsed = nowElapsed
+
+                val nextRemaining = serverRepository.decrementFreeRemainingTimeMs(deltaMs)
+                VpnRuntimeState.setFreeRemainingTimeMs(nextRemaining)
+
+                if (nextRemaining <= 0L) {
+                    VpnRuntimeState.appendLog(
+                        "WARN",
+                        "Free server time reached 00:00:00 — auto-disconnecting VPN"
+                    )
+                    VpnRuntimeState.setConnectionError(
+                        "Free server time expired. Watch an ad to add +6 hours."
+                    )
+                    userRequestedStop = true
+                    reconnectJob?.cancel()
+                    reconnectJob = null
+                    connectJob?.cancel()
+                    connectJob = null
+                    stopAllTunnels(userInitiated = false, preserveError = true)
+                    stopForegroundCompat()
+                    stopSelf()
+                    break
+                }
+            }
+        }
+    }
+
     private fun stopAllTunnels(
         userInitiated: Boolean,
         keepWakeLock: Boolean = false,
         preserveError: Boolean = false
     ) {
+        freeTimerJob?.cancel()
+        freeTimerJob = null
         statsJob?.cancel()
         statsJob = null
 

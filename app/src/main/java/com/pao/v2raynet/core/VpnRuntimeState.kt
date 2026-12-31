@@ -56,6 +56,9 @@ object VpnRuntimeState {
     private val _activeServerId = MutableStateFlow<String?>(null)
     val activeServerId: StateFlow<String?> = _activeServerId.asStateFlow()
 
+    private val _freeRemainingTimeMs = MutableStateFlow(3_600_000L)
+    val freeRemainingTimeMs: StateFlow<Long> = _freeRemainingTimeMs.asStateFlow()
+
     private val _logs = MutableStateFlow(
         listOf(
             LogEntry(now(), "INFO", "PAO READY NET Engine ready • Waiting for connection")
@@ -104,6 +107,10 @@ object VpnRuntimeState {
 
     fun setActiveServerId(serverId: String?) {
         _activeServerId.value = serverId
+    }
+
+    fun setFreeRemainingTimeMs(remainingMs: Long) {
+        _freeRemainingTimeMs.value = remainingMs.coerceAtLeast(0L)
     }
 
     fun resetTraffic() {

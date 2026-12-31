@@ -44,6 +44,8 @@ import {
   DEFAULT_ANNOUNCEMENT,
   DEFAULT_UPDATE_URL,
   DEFAULT_VERSION,
+  FREE_TIME_BONUS_MS,
+  INITIAL_FREE_TIME_MS,
   LogEntry,
   PROTOCOL_FILTERS,
   ServerNode,
@@ -53,6 +55,7 @@ import {
   exportLockedConfig,
   extractPortFromDnsResolver,
   formatBytes,
+  formatRemainingTimeHms,
   formatSyncTimestamp,
   formatVipExpirationCountdown,
   getOrCreateWebDeviceId,
@@ -61,8 +64,8 @@ import {
   importVipConfig,
   isDateExpired,
   isSupportedProtocol,
+  isVipServer,
   normalizeSlowDnsMode,
-  parseExpiryMillis,
   parseSubscriptionPayloadAsync,
   verifyAdminPassword,
 } from '../data/vpnServers';
@@ -246,15 +249,21 @@ export function PaoVpnPhonePreview() {
   const [activeModal, setActiveModal] = useState<ActiveModal>(null);
 
   // AdMob test state (mirrors Android AdMobManager with official Google Test Ad Unit IDs)
-  const [extendedExpiryMap, setExtendedExpiryMap] = useState<Record<string, number>>(() => {
+  const FREE_TIME_STORAGE_KEY = 'pao_free_remaining_time_ms_v1';
+  const [freeRemainingTimeMs, setFreeRemainingTimeMs] = useState<number>(() => {
     try {
-      const raw = window.localStorage.getItem('pao_vip_extended_expiry_v1');
-      return raw ? (JSON.parse(raw) as Record<string, number>) : {};
+      const raw = window.localStorage.getItem(FREE_TIME_STORAGE_KEY);
+      if (raw === null) {
+        window.localStorage.setItem(FREE_TIME_STORAGE_KEY, String(INITIAL_FREE_TIME_MS));
+        return INITIAL_FREE_TIME_MS;
+      }
+      const parsed = Number(raw);
+      return Number.isFinite(parsed) && parsed >= 0 ? parsed : INITIAL_FREE_TIME_MS;
     } catch {
-      return {};
+      return INITIAL_FREE_TIME_MS;
     }
   });
-  const [rewardedAdNode, setRewardedAdNode] = useState<ServerNode | null>(null);
+  const [rewardedAdVisible, setRewardedAdVisible] = useState(false);
   const [rewardedCountdown, setRewardedCountdown] = useState(0);
   const [interstitialVisible, setInterstitialVisible] = useState(false);
 
@@ -338,59 +347,86 @@ export function PaoVpnPhonePreview() {
   const vipDateInputRef = useRef<HTMLInputElement>(null);
   const payloadTextareaRef = useRef<HTMLTextAreaElement>(null);
 
-  const getEffectiveExpiryMs = (node: ServerNode | null): number | null => {
-    if (!node) return null;
-    const baseMs = parseExpiryMillis(node.expiresAt);
-    const extMs = extendedExpiryMap[node.id];
-    if (baseMs !== null && typeof extMs === 'number' && extMs > 0) {
-      return Math.max(baseMs, extMs);
+  const persistFreeRemainingMs = (nextMs: number) => {
+    const clamped = Math.max(0, nextMs);
+    setFreeRemainingTimeMs(clamped);
+    try {
+      window.localStorage.setItem(FREE_TIME_STORAGE_KEY, String(clamped));
+    } catch {
+      // Ignore storage quota errors
     }
-    if (typeof extMs === 'number' && extMs > 0) return extMs;
-    return baseMs;
   };
 
   useEffect(() => {
-    const effectiveMs = getEffectiveExpiryMs(selectedServer);
-    if (!effectiveMs && !selectedServer?.expiresAt?.trim()) return;
+    if (!selectedServer || !isVipServer(selectedServer) || !selectedServer.expiresAt?.trim()) {
+      return;
+    }
     setNowTick(Date.now());
     const id = window.setInterval(() => {
       setNowTick(Date.now());
     }, 15_000);
     return () => window.clearInterval(id);
-  }, [selectedServer?.id, selectedServer?.expiresAt, extendedExpiryMap]);
+  }, [selectedServer?.id, selectedServer?.expiresAt, selectedServer?.isVip, selectedServer?.name, selectedServer?.subtitle]);
+
+  // Real-time countdown & auto-disconnect for Free servers only
+  useEffect(() => {
+    if (connectionState !== 'CONNECTED' || !selectedServer || isVipServer(selectedServer)) {
+      return;
+    }
+    let lastTick = Date.now();
+    const id = window.setInterval(() => {
+      const now = Date.now();
+      const delta = Math.max(1000, now - lastTick);
+      lastTick = now;
+      setFreeRemainingTimeMs((prev) => {
+        const next = Math.max(0, prev - delta);
+        try {
+          window.localStorage.setItem(FREE_TIME_STORAGE_KEY, String(next));
+        } catch {
+          // Ignore storage errors
+        }
+        if (next <= 0) {
+          clearPendingTimers();
+          setConnectionState('DISCONNECTED');
+          setVerifiedLatencyMs(0);
+          setIsTestingLatency(false);
+          setSpeedDown(0);
+          setSpeedUp(0);
+          const msg = 'Free server time expired. Watch an ad to add +6 hours.';
+          setConnectionError(msg);
+          appendLog('WARN', 'Free server time reached 00:00:00 — auto-disconnecting VPN');
+          showToast(msg);
+        }
+        return next;
+      });
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [connectionState, selectedServer?.id]);
 
   useEffect(() => {
-    if (!rewardedAdNode || rewardedCountdown <= 0) return;
+    if (!rewardedAdVisible || rewardedCountdown <= 0) return;
     const t = window.setTimeout(() => {
       setRewardedCountdown((c) => Math.max(0, c - 1));
     }, 1000);
     return () => window.clearTimeout(t);
-  }, [rewardedAdNode, rewardedCountdown]);
+  }, [rewardedAdVisible, rewardedCountdown]);
 
-  const handleOpenRewardedAd = (node: ServerNode) => {
-    setRewardedAdNode(node);
+  const handleOpenRewardedAd = () => {
+    setRewardedAdVisible(true);
     setRewardedCountdown(3);
   };
 
   const handleClaimRewardedBonus = () => {
-    if (!rewardedAdNode || rewardedCountdown > 0) return;
-    const node = rewardedAdNode;
-    const BONUS_MS = 21_600_000; // 6 hours
-    const now = Date.now();
-    const currentMs = getEffectiveExpiryMs(node);
-    const anchor = currentMs !== null && currentMs > now ? currentMs : now;
-    const nextExpiry = anchor + BONUS_MS;
-    const nextMap = { ...extendedExpiryMap, [node.id]: nextExpiry };
-    setExtendedExpiryMap(nextMap);
-    try {
-      window.localStorage.setItem('pao_vip_extended_expiry_v1', JSON.stringify(nextMap));
-    } catch {
-      // Ignore storage quota errors
-    }
-    setNowTick(now);
-    setRewardedAdNode(null);
-    appendLog('OK', `+6 Hours added to ${node.name} via Rewarded Ad`);
-    showToast('+6 Hours added to your VPN timer!');
+    if (!rewardedAdVisible || rewardedCountdown > 0) return;
+    const next = freeRemainingTimeMs + FREE_TIME_BONUS_MS;
+    persistFreeRemainingMs(next);
+    setConnectionError(null);
+    setRewardedAdVisible(false);
+    appendLog(
+      'OK',
+      `+6 Hours added to Free server timer (Remaining: ${formatRemainingTimeHms(next)})`
+    );
+    showToast('+6 Hours added to your Free timer!');
   };
 
   useEffect(() => {
@@ -1100,11 +1136,22 @@ export function PaoVpnPhonePreview() {
         setServerListExpanded(true);
         return;
       }
-      const effectiveExpiryMs = getEffectiveExpiryMs(selectedServer);
-      if (effectiveExpiryMs !== null && Date.now() > effectiveExpiryMs) {
-        appendLog('WARN', `VIP Config expired on ${selectedServer.expiresAt || 'timer'} — connection blocked`);
-        setExpiredVipServer(selectedServer);
-        setActiveModal('expired_vip');
+      const isVipTarget = isVipServer(selectedServer);
+      if (isVipTarget) {
+        if (selectedServer.expiresAt && isDateExpired(selectedServer.expiresAt)) {
+          appendLog(
+            'WARN',
+            `VIP Config expired on ${selectedServer.expiresAt} — connection blocked`
+          );
+          setExpiredVipServer(selectedServer);
+          setActiveModal('expired_vip');
+          return;
+        }
+      } else if (freeRemainingTimeMs <= 0) {
+        const msg = 'Free server time expired. Watch an ad to add +6 hours.';
+        setConnectionError(msg);
+        appendLog('WARN', 'Free server time expired — watch an ad to add +6 hours');
+        showToast(msg);
         return;
       }
       clearPendingTimers();
@@ -1113,7 +1160,9 @@ export function PaoVpnPhonePreview() {
       setConnectionState('CONNECTING');
       setTotalDown(0);
       setTotalUp(0);
-      setInterstitialVisible(true);
+      if (!isVipTarget) {
+        setInterstitialVisible(true);
+      }
       const activeNode = selectedServer;
 
       if (activeNode.protocol === 'SlowDNS') {
@@ -1177,13 +1226,16 @@ export function PaoVpnPhonePreview() {
         timersRef.current.push(t1);
       }
     } else {
+      const isVipActive = isVipServer(selectedServer);
       clearPendingTimers();
       setConnectionState('DISCONNECTED');
       setVerifiedLatencyMs(0);
       setIsTestingLatency(false);
       setSpeedDown(0);
       setSpeedUp(0);
-      setInterstitialVisible(true);
+      if (!isVipActive) {
+        setInterstitialVisible(true);
+      }
       appendLog('WARN', 'Stopped TProxyService & local SOCKS5 tunnel, closed TUN fd');
     }
   };
@@ -1614,8 +1666,15 @@ export function PaoVpnPhonePreview() {
             )}
 
             <div className="flex-1 min-w-0">
-              <div className="text-[14px] font-bold text-slate-50 truncate">
-                {selectedServer?.name || 'No Server Selected'}
+              <div className="flex items-center gap-1.5 min-w-0">
+                <span className="text-[14px] font-bold text-slate-50 truncate">
+                  {selectedServer?.name || 'No Server Selected'}
+                </span>
+                {selectedServer && isVipServer(selectedServer) && (
+                  <span className="px-1.5 py-0.5 rounded-full border border-[#FFB300]/85 bg-[#FFB300]/15 text-[#FFB300] text-[8.5px] font-extrabold tracking-wide shrink-0">
+                    VIP
+                  </span>
+                )}
               </div>
               {!selectedServer && (
                 <div className="text-[11px] text-slate-400 truncate mt-0.5">
@@ -1718,8 +1777,15 @@ export function PaoVpnPhonePreview() {
                         />
 
                         <div className="flex-1 min-w-0">
-                          <div className="text-[12px] font-bold text-slate-50 truncate">
-                            {node.name}
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="text-[12px] font-bold text-slate-50 truncate">
+                              {node.name}
+                            </span>
+                            {isVipServer(node) && (
+                              <span className="px-1.5 py-0.5 rounded-full border border-[#FFB300]/85 bg-[#FFB300]/15 text-[#FFB300] text-[8px] font-extrabold tracking-wide shrink-0">
+                                VIP
+                              </span>
+                            )}
                           </div>
                         </div>
 
@@ -1811,45 +1877,62 @@ export function PaoVpnPhonePreview() {
               </div>
             </div>
           )}
-          {/* VIP Expiration Banner + Rewarded Ad "+ 6 Hours (Watch Ad)" button */}
-          {(() => {
-            const effectiveMs = getEffectiveExpiryMs(selectedServer);
-            const vipCountdown = formatVipExpirationCountdown(
-              selectedServer?.expiresAt,
-              nowTick,
-              effectiveMs
-            );
-            const bannerColor = vipCountdown?.isExpired ? '#FF3B30' : '#00E676';
-            const bgColor = vipCountdown?.isExpired ? '#280D11' : '#0A2417';
+          {/* VIP Expiration Banner OR Free Remaining Time + Rewarded Ad "+ 6 Hours" */}
+          {selectedServer && (() => {
+            if (isVipServer(selectedServer)) {
+              const vipCountdown = formatVipExpirationCountdown(
+                selectedServer.expiresAt,
+                nowTick
+              );
+              if (!vipCountdown) return null;
+              const bannerColor = vipCountdown.isExpired ? '#FF3B30' : '#00E676';
+              const bgColor = vipCountdown.isExpired ? '#280D11' : '#0A2417';
+              return (
+                <div
+                  className="mt-2.5 w-full rounded-xl px-3.5 py-2 flex items-center justify-center gap-2 text-center"
+                  style={{
+                    backgroundColor: bgColor,
+                    border: `1.25px solid ${bannerColor}D9`,
+                    boxShadow: `0 0 12px ${bannerColor}40`,
+                    color: bannerColor,
+                  }}
+                >
+                  <Clock className="w-3.5 h-3.5 shrink-0" />
+                  <span className="text-[11px] font-bold truncate">{vipCountdown.text}</span>
+                </div>
+              );
+            }
+
+            const isFreeExpired = freeRemainingTimeMs <= 0;
+            const freeColor = isFreeExpired ? '#FF3B30' : '#00B8D4';
+            const freeBg = isFreeExpired ? '#280D11' : '#0B1E29';
             return (
               <>
-                {vipCountdown && (
-                  <div
-                    className="mt-2.5 w-full rounded-xl px-3.5 py-2 flex items-center justify-center gap-2 text-center"
-                    style={{
-                      backgroundColor: bgColor,
-                      border: `1.25px solid ${bannerColor}D9`,
-                      boxShadow: `0 0 12px ${bannerColor}40`,
-                      color: bannerColor,
-                    }}
-                  >
-                    <Clock className="w-3.5 h-3.5 shrink-0" />
-                    <span className="text-[11px] font-bold truncate">{vipCountdown.text}</span>
-                  </div>
-                )}
-                {selectedServer && (
-                  <button
-                    type="button"
-                    onClick={() => handleOpenRewardedAd(selectedServer)}
-                    className="mt-2 w-full rounded-xl px-3.5 py-2 flex items-center justify-center gap-2 text-center bg-[#0E2A1E] border border-[#00E676]/85 text-[#00E676] hover:bg-[#133827] transition-all active:scale-[0.99]"
-                    style={{ boxShadow: '0 0 12px rgba(0, 230, 118, 0.25)' }}
-                  >
-                    <PlayCircle className="w-4 h-4 shrink-0" />
-                    <span className="text-[11px] font-extrabold truncate">
-                      + 6 Hours (Watch Ad)
-                    </span>
-                  </button>
-                )}
+                <div
+                  className="mt-2.5 w-full rounded-xl px-3.5 py-2 flex items-center justify-center gap-2 text-center"
+                  style={{
+                    backgroundColor: freeBg,
+                    border: `1.25px solid ${freeColor}CC`,
+                    boxShadow: `0 0 12px ${freeColor}33`,
+                    color: freeColor,
+                  }}
+                >
+                  <Clock className="w-3.5 h-3.5 shrink-0" />
+                  <span className="text-[11px] font-bold font-mono truncate">
+                    Remaining Time: {formatRemainingTimeHms(freeRemainingTimeMs)}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleOpenRewardedAd}
+                  className="mt-2 w-full rounded-xl px-3.5 py-2 flex items-center justify-center gap-2 text-center bg-[#0E2A1E] border border-[#00E676]/85 text-[#00E676] hover:bg-[#133827] transition-all active:scale-[0.99]"
+                  style={{ boxShadow: '0 0 12px rgba(0, 230, 118, 0.25)' }}
+                >
+                  <PlayCircle className="w-4 h-4 shrink-0" />
+                  <span className="text-[11px] font-extrabold truncate">
+                    + 6 Hours (Watch Ad)
+                  </span>
+                </button>
               </>
             );
           })()}
@@ -2004,28 +2087,30 @@ export function PaoVpnPhonePreview() {
         </button>
       </footer>
 
-      {/* Adaptive AdMob Banner Ad (Official Test Unit) */}
-      <div className="bg-[#0D141C] border-t border-[#1F2B38] px-3 py-2 flex items-center justify-between gap-2 shrink-0 min-h-[50px]">
-        <div className="flex items-center gap-2 min-w-0">
-          <span className="px-1.5 py-0.5 rounded bg-[#FFB300] text-[#0B1015] text-[8px] font-extrabold tracking-wider shrink-0">
-            TEST AD
-          </span>
-          <div className="min-w-0">
-            <div className="text-[10px] font-bold text-slate-200 truncate">
-              Adaptive Banner · AdMob
-            </div>
-            <div className="text-[8.5px] font-mono text-slate-500 truncate">
-              ca-app-pub-3940256099942544/6300978111
+      {/* Adaptive AdMob Banner Ad (Shown ONLY for Free servers) */}
+      {selectedServer && !isVipServer(selectedServer) && (
+        <div className="bg-[#0D141C] border-t border-[#1F2B38] px-3 py-2 flex items-center justify-between gap-2 shrink-0 min-h-[50px]">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="px-1.5 py-0.5 rounded bg-[#FFB300] text-[#0B1015] text-[8px] font-extrabold tracking-wider shrink-0">
+              TEST AD
+            </span>
+            <div className="min-w-0">
+              <div className="text-[10px] font-bold text-slate-200 truncate">
+                Adaptive Banner · AdMob
+              </div>
+              <div className="text-[8.5px] font-mono text-slate-500 truncate">
+                ca-app-pub-3940256099942544/6300978111
+              </div>
             </div>
           </div>
+          <span className="text-[9px] font-bold text-[#00B8D4] whitespace-nowrap shrink-0">
+            320×50
+          </span>
         </div>
-        <span className="text-[9px] font-bold text-[#00B8D4] whitespace-nowrap shrink-0">
-          320×50
-        </span>
-      </div>
+      )}
 
       {/* Rewarded Ad Test Overlay (+ 6 Hours) */}
-      {rewardedAdNode && (
+      {rewardedAdVisible && (
         <div className="absolute inset-0 z-50 bg-black/90 backdrop-blur-sm flex items-center justify-center p-5">
           <div className="w-full rounded-2xl bg-[#131B24] border border-[#00E676]/55 p-5 text-center shadow-2xl">
             <span className="inline-block px-2 py-0.5 rounded bg-[#FFB300] text-[#0B1015] text-[9px] font-extrabold tracking-wider">
@@ -2058,7 +2143,7 @@ export function PaoVpnPhonePreview() {
               </button>
               <button
                 type="button"
-                onClick={() => setRewardedAdNode(null)}
+                onClick={() => setRewardedAdVisible(false)}
                 className="w-full py-2 rounded-xl text-[11px] font-semibold text-slate-400 hover:text-slate-200"
               >
                 Cancel (No reward)

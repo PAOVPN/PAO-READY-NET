@@ -99,6 +99,7 @@ data class RemoteServerItem(
     val info: String = "",
     val pingMs: Int = 0,
     val isProtected: Boolean = false,
+    val isVip: Boolean = false,
     val expiresAt: String? = null,
     val lockedDeviceId: String? = null
 )
@@ -146,6 +147,7 @@ data class ServerNode(
     val subtitle: String,
     val pingMs: Int = 0,
     val isProtected: Boolean = false,
+    val isVip: Boolean = false,
     val isCustom: Boolean = false,
     val expiresAt: String? = null,
     val adminNote: String? = null,
@@ -241,51 +243,49 @@ class ServerRepository(context: Context) {
         prefs.edit().putBoolean(KEY_AUTO_RECONNECT_ENABLED, enabled).apply()
     }
 
-    private fun loadExtendedExpiryMap(): MutableMap<String, Long> {
-        val raw = prefs.getString(KEY_EXTENDED_EXPIRY_MAP, null) ?: return mutableMapOf()
-        return try {
-            val type = object : TypeToken<Map<String, Long>>() {}.type
-            val parsed: Map<String, Long>? = gson.fromJson(raw, type)
-            parsed?.toMutableMap() ?: mutableMapOf()
-        } catch (_: Exception) {
-            mutableMapOf()
+    fun getFreeRemainingTimeMs(): Long = synchronized(freeTimeLock) {
+        if (!prefs.contains(KEY_FREE_REMAINING_TIME_MS)) {
+            prefs.edit().putLong(KEY_FREE_REMAINING_TIME_MS, INITIAL_FREE_TIME_MS).apply()
+            return INITIAL_FREE_TIME_MS
         }
+        return prefs.getLong(KEY_FREE_REMAINING_TIME_MS, INITIAL_FREE_TIME_MS).coerceAtLeast(0L)
     }
 
-    fun getExtendedExpiryMillis(serverId: String?): Long? {
-        val key = serverId?.trim()?.takeIf { it.isNotBlank() } ?: return null
-        return loadExtendedExpiryMap()[key]?.takeIf { it > 0L }
+    fun setFreeRemainingTimeMs(remainingMs: Long): Long = synchronized(freeTimeLock) {
+        val clamped = remainingMs.coerceAtLeast(0L)
+        prefs.edit().putLong(KEY_FREE_REMAINING_TIME_MS, clamped).apply()
+        return clamped
     }
 
-    fun getEffectiveExpiryMillis(node: ServerNode?): Long? {
-        if (node == null) return null
-        val baseMs = node.expiresAt?.trim()?.takeIf { it.isNotBlank() }?.let { parseExpiryMillis(it) }
-        val extendedMs = getExtendedExpiryMillis(node.id)
-        return when {
-            baseMs != null && extendedMs != null -> maxOf(baseMs, extendedMs)
-            extendedMs != null -> extendedMs
-            else -> baseMs
+    fun decrementFreeRemainingTimeMs(deltaMs: Long): Long = synchronized(freeTimeLock) {
+        val current = if (!prefs.contains(KEY_FREE_REMAINING_TIME_MS)) {
+            INITIAL_FREE_TIME_MS
+        } else {
+            prefs.getLong(KEY_FREE_REMAINING_TIME_MS, INITIAL_FREE_TIME_MS).coerceAtLeast(0L)
         }
-    }
-
-    fun isServerExpired(node: ServerNode): Boolean {
-        val effectiveMs = getEffectiveExpiryMillis(node) ?: return false
-        return System.currentTimeMillis() > effectiveMs
+        val next = (current - deltaMs.coerceAtLeast(0L)).coerceAtLeast(0L)
+        prefs.edit().putLong(KEY_FREE_REMAINING_TIME_MS, next).apply()
+        return next
     }
 
     /**
-     * Adds [bonusMs] (default 6 hours = 21,600,000 ms) to the server's remaining
-     * expiration timer and persists it locally so it survives app restarts.
+     * Adds [bonusMs] (default 6 hours = 21,600,000 ms) to the shared Free server
+     * remaining time balance and persists it locally so it survives app restarts.
      */
-    fun addBonusTimeMillis(node: ServerNode, bonusMs: Long = 21_600_000L): Long {
-        val now = System.currentTimeMillis()
-        val currentMs = getEffectiveExpiryMillis(node)
-        val anchorMs = if (currentMs != null && currentMs > now) currentMs else now
-        val nextExpiryMs = anchorMs + bonusMs.coerceAtLeast(0L)
-        val map = loadExtendedExpiryMap()
-        map[node.id] = nextExpiryMs
-        prefs.edit().putString(KEY_EXTENDED_EXPIRY_MAP, gson.toJson(map)).apply()
-        return nextExpiryMs
+    fun addFreeRemainingTimeMs(bonusMs: Long = FREE_TIME_BONUS_MS): Long = synchronized(freeTimeLock) {
+        val current = if (!prefs.contains(KEY_FREE_REMAINING_TIME_MS)) {
+            INITIAL_FREE_TIME_MS
+        } else {
+            prefs.getLong(KEY_FREE_REMAINING_TIME_MS, INITIAL_FREE_TIME_MS).coerceAtLeast(0L)
+        }
+        val next = current + bonusMs.coerceAtLeast(0L)
+        prefs.edit().putLong(KEY_FREE_REMAINING_TIME_MS, next).apply()
+        return next
+    }
+
+    fun isServerExpired(node: ServerNode): Boolean {
+        val rawExpiry = node.expiresAt?.trim()?.takeIf { it.isNotBlank() } ?: return false
+        return isDateExpired(rawExpiry)
     }
 
     fun getCustomServers(): List<ServerNode> {
@@ -628,7 +628,10 @@ class ServerRepository(context: Context) {
         private const val KEY_SYNCED_REMOTE_VERSION = "synced_remote_version"
         private const val KEY_WAKE_LOCK_ENABLED = "wake_lock_enabled"
         private const val KEY_AUTO_RECONNECT_ENABLED = "auto_reconnect_enabled"
-        private const val KEY_EXTENDED_EXPIRY_MAP = "vip_extended_expiry_map_json"
+        private const val KEY_FREE_REMAINING_TIME_MS = "free_server_remaining_time_ms"
+        const val INITIAL_FREE_TIME_MS = 3_600_000L // 1 free hour for first-time users
+        const val FREE_TIME_BONUS_MS = 21_600_000L // +6 hours per rewarded ad
+        private val freeTimeLock = Any()
         private const val PAOLOCK_PREFIX = "paolock://"
         const val PAOVIP_PREFIX = "PAOVIP1:"
         private const val PAOVIP_URI_PREFIX = "paovip://"
@@ -690,7 +693,8 @@ class ServerRepository(context: Context) {
                         else -> "V2Ray • Protected"
                     },
                     pingMs = node.pingMs,
-                    isProtected = node.isProtected
+                    isProtected = node.isProtected,
+                    isVip = isVipServer(node)
                 )
             }
             val payload = RemoteServerResponse(
@@ -820,6 +824,9 @@ class ServerRepository(context: Context) {
                                 subtitle = resolvedSub,
                                 pingMs = if (pingMs > 0) pingMs else vipNode.pingMs,
                                 isProtected = true,
+                                isVip = isVip || vipNode.isVip ||
+                                    resolvedName.contains("VIP", ignoreCase = true) ||
+                                    resolvedSub.contains("VIP", ignoreCase = true),
                                 isCustom = isCustom,
                                 expiresAt = itemExpiry ?: vipNode.expiresAt,
                                 lockedDeviceId = itemLockedDevice ?: vipNode.lockedDeviceId
@@ -851,6 +858,9 @@ class ServerRepository(context: Context) {
                             subtitle = resolvedSub,
                             pingMs = if (pingMs > 0) pingMs else parsed.pingMs,
                             isProtected = isProtected || parsed.isProtected,
+                            isVip = isVip || parsed.isVip ||
+                                resolvedName.contains("VIP", ignoreCase = true) ||
+                                resolvedSub.contains("VIP", ignoreCase = true),
                             isCustom = isCustom,
                             expiresAt = expiresAt?.trim()?.takeIf { it.isNotBlank() } ?: parsed.expiresAt,
                             lockedDeviceId = lockedDeviceId?.trim()?.uppercase(Locale.US)?.takeIf { it.isNotBlank() }
@@ -903,6 +913,10 @@ class ServerRepository(context: Context) {
                     subtitle = info.ifBlank { defaultSub },
                     pingMs = pingMs,
                     isProtected = isProtected,
+                    isVip = isVip ||
+                        name.contains("VIP", ignoreCase = true) ||
+                        info.contains("VIP", ignoreCase = true) ||
+                        network?.contains("VIP", ignoreCase = true) == true,
                     isCustom = isCustom,
                     expiresAt = expiresAt?.trim()?.takeIf { it.isNotBlank() },
                     lockedDeviceId = lockedDeviceId?.trim()?.uppercase(Locale.US)?.takeIf { it.isNotBlank() }
@@ -957,6 +971,10 @@ class ServerRepository(context: Context) {
                 subtitle = info.ifBlank { defaultSub },
                 pingMs = pingMs,
                 isProtected = isProtected,
+                isVip = isVip ||
+                    name.contains("VIP", ignoreCase = true) ||
+                    info.contains("VIP", ignoreCase = true) ||
+                    network?.contains("VIP", ignoreCase = true) == true,
                 isCustom = isCustom,
                 expiresAt = expiresAt?.trim()?.takeIf { it.isNotBlank() },
                 lockedDeviceId = lockedDeviceId?.trim()?.uppercase(Locale.US)?.takeIf { it.isNotBlank() }
@@ -1289,26 +1307,36 @@ class ServerRepository(context: Context) {
             return System.currentTimeMillis() > millis
         }
 
+        fun isVipServer(node: ServerNode?): Boolean {
+            if (node == null) return false
+            return node.isVip ||
+                node.name.contains("VIP", ignoreCase = true) ||
+                node.subtitle.contains("VIP", ignoreCase = true)
+        }
+
+        fun formatRemainingTimeHms(remainingMs: Long): String {
+            val totalSeconds = (remainingMs.coerceAtLeast(0L) / 1000L)
+            val hours = totalSeconds / 3600L
+            val minutes = (totalSeconds % 3600L) / 60L
+            val seconds = totalSeconds % 60L
+            return String.format(Locale.US, "%02d:%02d:%02d", hours, minutes, seconds)
+        }
+
         fun formatVipExpirationCountdown(
             rawDate: String?,
-            nowMillis: Long = System.currentTimeMillis(),
-            overrideExpiryMillis: Long? = null
+            nowMillis: Long = System.currentTimeMillis()
         ): VipCountdownStatus? {
             val clean = rawDate?.trim().orEmpty()
-            val targetMs = overrideExpiryMillis ?: clean.takeIf { it.isNotBlank() }?.let { parseExpiryMillis(it) }
-            if (targetMs == null) {
-                if (clean.isBlank()) return null
-                return VipCountdownStatus(
-                    text = "VIP Expires on: $clean",
-                    isExpired = false,
-                    isExpiringSoon = false
-                )
-            }
+            if (clean.isBlank()) return null
+            val targetMs = parseExpiryMillis(clean) ?: return VipCountdownStatus(
+                text = "VIP Expires on: $clean",
+                isExpired = false,
+                isExpiringSoon = false
+            )
             val diff = targetMs - nowMillis
             if (diff <= 0L) {
-                val label = clean.ifBlank { "Expired" }
                 return VipCountdownStatus(
-                    text = "VIP Expired ($label)",
+                    text = "VIP Expired ($clean)",
                     isExpired = true,
                     isExpiringSoon = true
                 )

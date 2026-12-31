@@ -42,6 +42,7 @@ export interface ServerNode {
   allowInsecure?: boolean;
   info: string;
   isProtected: boolean;
+  isVip?: boolean;
   isCustom?: boolean;
   expiresAt?: string;
   adminNote?: string;
@@ -99,6 +100,7 @@ export interface RemoteServerConfigPayload {
     info?: string;
     pingMs?: number;
     isProtected?: boolean;
+    isVip?: boolean;
     expiresAt?: string;
     lockedDeviceId?: string;
   }>;
@@ -303,6 +305,12 @@ export async function mapRemotePayloadToServersAsync(
           info: subtitleText,
           pingMs: item.pingMs ?? vipNode.pingMs,
           isProtected: true,
+          isVip: Boolean(
+            item.isVip ||
+              vipNode.isVip ||
+              /vip/i.test(resolvedName) ||
+              /vip/i.test(subtitleText)
+          ),
           isCustom,
           expiresAt: itemExpiry || vipNode.expiresAt,
           lockedDeviceId: itemLockedDevice || vipNode.lockedDeviceId,
@@ -353,6 +361,12 @@ export function mapRemotePayloadToServers(
           info: subtitleText,
           pingMs: item.pingMs ?? parsed.node.pingMs,
           isProtected: item.isProtected ?? parsed.node.isProtected,
+          isVip: Boolean(
+            item.isVip ||
+              parsed.node.isVip ||
+              /vip/i.test(resolvedName) ||
+              /vip/i.test(subtitleText)
+          ),
           isCustom,
           expiresAt: item.expiresAt?.trim() || parsed.node.expiresAt,
           lockedDeviceId: item.lockedDeviceId?.trim().toUpperCase() || parsed.node.lockedDeviceId,
@@ -403,6 +417,12 @@ export function mapRemotePayloadToServers(
           publicKey: pubKey,
           info: subtitleText,
           isProtected: item.isProtected ?? false,
+          isVip: Boolean(
+            item.isVip ||
+              /vip/i.test(resolvedName) ||
+              /vip/i.test(subtitleText) ||
+              /vip/i.test(item.network || '')
+          ),
           isCustom,
           expiresAt: item.expiresAt?.trim() || undefined,
           lockedDeviceId: item.lockedDeviceId?.trim().toUpperCase() || undefined,
@@ -460,6 +480,12 @@ export function mapRemotePayloadToServers(
         allowInsecure: item.allowInsecure ?? false,
         info: subtitleText,
         isProtected: item.isProtected ?? false,
+        isVip: Boolean(
+          item.isVip ||
+            /vip/i.test(resolvedName) ||
+            /vip/i.test(subtitleText) ||
+            /vip/i.test(item.network || '')
+        ),
         isCustom,
         expiresAt: item.expiresAt?.trim() || undefined,
         lockedDeviceId: item.lockedDeviceId?.trim().toUpperCase() || undefined,
@@ -567,18 +593,35 @@ export function isDateExpired(rawDate?: string): boolean {
   return Date.now() > parsed;
 }
 
+export const INITIAL_FREE_TIME_MS = 3_600_000; // 1 hour
+export const FREE_TIME_BONUS_MS = 21_600_000; // +6 hours
+
+export function isVipServer(node?: ServerNode | null): boolean {
+  if (!node) return false;
+  return Boolean(
+    node.isVip ||
+      /vip/i.test(node.name || '') ||
+      /vip/i.test(node.subtitle || '') ||
+      /vip/i.test(node.info || '')
+  );
+}
+
+export function formatRemainingTimeHms(remainingMs: number): string {
+  const totalSeconds = Math.floor(Math.max(0, remainingMs) / 1000);
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  return [hours, minutes, seconds].map((n) => String(n).padStart(2, '0')).join(':');
+}
+
 export function formatVipExpirationCountdown(
   rawDate?: string,
-  nowMillis: number = Date.now(),
-  overrideExpiryMillis?: number | null
+  nowMillis: number = Date.now()
 ): VipCountdownStatus | null {
   const clean = (rawDate || '').trim();
-  const targetMs =
-    typeof overrideExpiryMillis === 'number' && overrideExpiryMillis > 0
-      ? overrideExpiryMillis
-      : parseExpiryMillis(clean);
+  if (!clean) return null;
+  const targetMs = parseExpiryMillis(clean);
   if (targetMs === null) {
-    if (!clean) return null;
     return {
       text: `VIP Expires on: ${clean}`,
       isExpired: false,
@@ -588,7 +631,7 @@ export function formatVipExpirationCountdown(
   const diff = targetMs - nowMillis;
   if (diff <= 0) {
     return {
-      text: `VIP Expired (${clean || 'Expired'})`,
+      text: `VIP Expired (${clean})`,
       isExpired: true,
       isExpiringSoon: true,
     };

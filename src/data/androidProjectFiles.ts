@@ -1095,6 +1095,9 @@ object VpnRuntimeState {
     private val _activeServerId = MutableStateFlow<String?>(null)
     val activeServerId: StateFlow<String?> = _activeServerId.asStateFlow()
 
+    private val _freeRemainingTimeMs = MutableStateFlow(3_600_000L)
+    val freeRemainingTimeMs: StateFlow<Long> = _freeRemainingTimeMs.asStateFlow()
+
     private val _logs = MutableStateFlow(
         listOf(
             LogEntry(now(), "INFO", "PAO READY NET Engine ready • Waiting for connection")
@@ -1143,6 +1146,10 @@ object VpnRuntimeState {
 
     fun setActiveServerId(serverId: String?) {
         _activeServerId.value = serverId
+    }
+
+    fun setFreeRemainingTimeMs(remainingMs: Long) {
+        _freeRemainingTimeMs.value = remainingMs.coerceAtLeast(0L)
     }
 
     fun resetTraffic() {
@@ -4437,6 +4444,7 @@ import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
+import android.os.SystemClock
 import android.system.Os
 import androidx.core.app.NotificationCompat
 import com.google.gson.Gson
@@ -4451,6 +4459,7 @@ import com.pao.v2raynet.core.SshWsTunnelManager
 import com.pao.v2raynet.core.TunnelState
 import com.pao.v2raynet.core.VpnRuntimeState
 import com.pao.v2raynet.data.ServerNode
+import com.pao.v2raynet.data.ServerRepository
 import com.pao.v2raynet.data.VpnProtocol
 import hev.htproxy.TProxyService
 import kotlinx.coroutines.CancellationException
@@ -4481,6 +4490,7 @@ class PaoVpnService : VpnService() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val gson = Gson()
+    private val serverRepository by lazy { ServerRepository(applicationContext) }
 
     private var vpnInterface: ParcelFileDescriptor? = null
     private var detachedTunFd: Int = -1
@@ -4495,10 +4505,12 @@ class PaoVpnService : VpnService() {
     private var statsJob: Job? = null
     private var reconnectJob: Job? = null
     private var latencyTestJob: Job? = null
+    private var freeTimerJob: Job? = null
 
     private var tunnelWakeLock: PowerManager.WakeLock? = null
 
     private var activeNode: ServerNode? = null
+    private var activeIsVip: Boolean = false
     private var activeBypassLan: Boolean = true
     private var activeMuxEnabled: Boolean = false
     private var activeWakeLockEnabled: Boolean = true
@@ -4580,6 +4592,27 @@ class PaoVpnService : VpnService() {
                     return START_NOT_STICKY
                 }
 
+                val isVipNode = ServerRepository.isVipServer(node)
+                if (!isVipNode) {
+                    val remainingMs = serverRepository.getFreeRemainingTimeMs()
+                    VpnRuntimeState.setFreeRemainingTimeMs(remainingMs)
+                    if (remainingMs <= 0L) {
+                        startForegroundCompat(
+                            buildNotification("PAO READY NET", "Free", "Time Expired")
+                        )
+                        VpnRuntimeState.appendLog(
+                            "WARN",
+                            "Free server time expired (00:00:00) — watch an ad to add +6 hours"
+                        )
+                        VpnRuntimeState.setConnectionError(
+                            "Free server time expired. Watch an ad to add +6 hours."
+                        )
+                        stopForegroundCompat()
+                        stopSelf()
+                        return START_NOT_STICKY
+                    }
+                }
+
                 userRequestedStop = false
                 wasSessionConnected = false
                 reconnectAttempts = 0
@@ -4587,6 +4620,7 @@ class PaoVpnService : VpnService() {
                 reconnectJob = null
 
                 activeNode = node
+                activeIsVip = isVipNode
                 VpnRuntimeState.setActiveServerId(node.id)
                 activeBypassLan = bypassLan
                 activeMuxEnabled = muxEnabled
@@ -4835,6 +4869,11 @@ class PaoVpnService : VpnService() {
                             node.protocol == VpnProtocol.SLOWDNS
                         )
                 )
+
+                // Start real-time Free server countdown in background (never for VIP servers)
+                if (!ServerRepository.isVipServer(node)) {
+                    startFreeServerCountdownMonitor()
+                }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
@@ -5269,11 +5308,61 @@ class PaoVpnService : VpnService() {
         }
     }
 
+    private fun startFreeServerCountdownMonitor() {
+        freeTimerJob?.cancel()
+        val initialRemaining = serverRepository.getFreeRemainingTimeMs()
+        VpnRuntimeState.setFreeRemainingTimeMs(initialRemaining)
+        if (initialRemaining <= 0L) {
+            VpnRuntimeState.appendLog("WARN", "Free server time expired — auto-disconnecting VPN")
+            VpnRuntimeState.setConnectionError("Free server time expired. Watch an ad to add +6 hours.")
+            stopAllTunnels(userInitiated = false, preserveError = true)
+            stopForegroundCompat()
+            stopSelf()
+            return
+        }
+
+        freeTimerJob = serviceScope.launch {
+            var lastTickElapsed = SystemClock.elapsedRealtime()
+            while (isActive && !userRequestedStop && !activeIsVip &&
+                VpnRuntimeState.tunnelState.value == TunnelState.CONNECTED
+            ) {
+                delay(1000L)
+                val nowElapsed = SystemClock.elapsedRealtime()
+                val deltaMs = (nowElapsed - lastTickElapsed).coerceIn(1000L, 10_000L)
+                lastTickElapsed = nowElapsed
+
+                val nextRemaining = serverRepository.decrementFreeRemainingTimeMs(deltaMs)
+                VpnRuntimeState.setFreeRemainingTimeMs(nextRemaining)
+
+                if (nextRemaining <= 0L) {
+                    VpnRuntimeState.appendLog(
+                        "WARN",
+                        "Free server time reached 00:00:00 — auto-disconnecting VPN"
+                    )
+                    VpnRuntimeState.setConnectionError(
+                        "Free server time expired. Watch an ad to add +6 hours."
+                    )
+                    userRequestedStop = true
+                    reconnectJob?.cancel()
+                    reconnectJob = null
+                    connectJob?.cancel()
+                    connectJob = null
+                    stopAllTunnels(userInitiated = false, preserveError = true)
+                    stopForegroundCompat()
+                    stopSelf()
+                    break
+                }
+            }
+        }
+    }
+
     private fun stopAllTunnels(
         userInitiated: Boolean,
         keepWakeLock: Boolean = false,
         preserveError: Boolean = false
     ) {
+        freeTimerJob?.cancel()
+        freeTimerJob = null
         statsJob?.cancel()
         statsJob = null
 
@@ -5537,6 +5626,7 @@ data class RemoteServerItem(
     val info: String = "",
     val pingMs: Int = 0,
     val isProtected: Boolean = false,
+    val isVip: Boolean = false,
     val expiresAt: String? = null,
     val lockedDeviceId: String? = null
 )
@@ -5584,6 +5674,7 @@ data class ServerNode(
     val subtitle: String,
     val pingMs: Int = 0,
     val isProtected: Boolean = false,
+    val isVip: Boolean = false,
     val isCustom: Boolean = false,
     val expiresAt: String? = null,
     val adminNote: String? = null,
@@ -5679,51 +5770,49 @@ class ServerRepository(context: Context) {
         prefs.edit().putBoolean(KEY_AUTO_RECONNECT_ENABLED, enabled).apply()
     }
 
-    private fun loadExtendedExpiryMap(): MutableMap<String, Long> {
-        val raw = prefs.getString(KEY_EXTENDED_EXPIRY_MAP, null) ?: return mutableMapOf()
-        return try {
-            val type = object : TypeToken<Map<String, Long>>() {}.type
-            val parsed: Map<String, Long>? = gson.fromJson(raw, type)
-            parsed?.toMutableMap() ?: mutableMapOf()
-        } catch (_: Exception) {
-            mutableMapOf()
+    fun getFreeRemainingTimeMs(): Long = synchronized(freeTimeLock) {
+        if (!prefs.contains(KEY_FREE_REMAINING_TIME_MS)) {
+            prefs.edit().putLong(KEY_FREE_REMAINING_TIME_MS, INITIAL_FREE_TIME_MS).apply()
+            return INITIAL_FREE_TIME_MS
         }
+        return prefs.getLong(KEY_FREE_REMAINING_TIME_MS, INITIAL_FREE_TIME_MS).coerceAtLeast(0L)
     }
 
-    fun getExtendedExpiryMillis(serverId: String?): Long? {
-        val key = serverId?.trim()?.takeIf { it.isNotBlank() } ?: return null
-        return loadExtendedExpiryMap()[key]?.takeIf { it > 0L }
+    fun setFreeRemainingTimeMs(remainingMs: Long): Long = synchronized(freeTimeLock) {
+        val clamped = remainingMs.coerceAtLeast(0L)
+        prefs.edit().putLong(KEY_FREE_REMAINING_TIME_MS, clamped).apply()
+        return clamped
     }
 
-    fun getEffectiveExpiryMillis(node: ServerNode?): Long? {
-        if (node == null) return null
-        val baseMs = node.expiresAt?.trim()?.takeIf { it.isNotBlank() }?.let { parseExpiryMillis(it) }
-        val extendedMs = getExtendedExpiryMillis(node.id)
-        return when {
-            baseMs != null && extendedMs != null -> maxOf(baseMs, extendedMs)
-            extendedMs != null -> extendedMs
-            else -> baseMs
+    fun decrementFreeRemainingTimeMs(deltaMs: Long): Long = synchronized(freeTimeLock) {
+        val current = if (!prefs.contains(KEY_FREE_REMAINING_TIME_MS)) {
+            INITIAL_FREE_TIME_MS
+        } else {
+            prefs.getLong(KEY_FREE_REMAINING_TIME_MS, INITIAL_FREE_TIME_MS).coerceAtLeast(0L)
         }
-    }
-
-    fun isServerExpired(node: ServerNode): Boolean {
-        val effectiveMs = getEffectiveExpiryMillis(node) ?: return false
-        return System.currentTimeMillis() > effectiveMs
+        val next = (current - deltaMs.coerceAtLeast(0L)).coerceAtLeast(0L)
+        prefs.edit().putLong(KEY_FREE_REMAINING_TIME_MS, next).apply()
+        return next
     }
 
     /**
-     * Adds [bonusMs] (default 6 hours = 21,600,000 ms) to the server's remaining
-     * expiration timer and persists it locally so it survives app restarts.
+     * Adds [bonusMs] (default 6 hours = 21,600,000 ms) to the shared Free server
+     * remaining time balance and persists it locally so it survives app restarts.
      */
-    fun addBonusTimeMillis(node: ServerNode, bonusMs: Long = 21_600_000L): Long {
-        val now = System.currentTimeMillis()
-        val currentMs = getEffectiveExpiryMillis(node)
-        val anchorMs = if (currentMs != null && currentMs > now) currentMs else now
-        val nextExpiryMs = anchorMs + bonusMs.coerceAtLeast(0L)
-        val map = loadExtendedExpiryMap()
-        map[node.id] = nextExpiryMs
-        prefs.edit().putString(KEY_EXTENDED_EXPIRY_MAP, gson.toJson(map)).apply()
-        return nextExpiryMs
+    fun addFreeRemainingTimeMs(bonusMs: Long = FREE_TIME_BONUS_MS): Long = synchronized(freeTimeLock) {
+        val current = if (!prefs.contains(KEY_FREE_REMAINING_TIME_MS)) {
+            INITIAL_FREE_TIME_MS
+        } else {
+            prefs.getLong(KEY_FREE_REMAINING_TIME_MS, INITIAL_FREE_TIME_MS).coerceAtLeast(0L)
+        }
+        val next = current + bonusMs.coerceAtLeast(0L)
+        prefs.edit().putLong(KEY_FREE_REMAINING_TIME_MS, next).apply()
+        return next
+    }
+
+    fun isServerExpired(node: ServerNode): Boolean {
+        val rawExpiry = node.expiresAt?.trim()?.takeIf { it.isNotBlank() } ?: return false
+        return isDateExpired(rawExpiry)
     }
 
     fun getCustomServers(): List<ServerNode> {
@@ -6066,7 +6155,10 @@ class ServerRepository(context: Context) {
         private const val KEY_SYNCED_REMOTE_VERSION = "synced_remote_version"
         private const val KEY_WAKE_LOCK_ENABLED = "wake_lock_enabled"
         private const val KEY_AUTO_RECONNECT_ENABLED = "auto_reconnect_enabled"
-        private const val KEY_EXTENDED_EXPIRY_MAP = "vip_extended_expiry_map_json"
+        private const val KEY_FREE_REMAINING_TIME_MS = "free_server_remaining_time_ms"
+        const val INITIAL_FREE_TIME_MS = 3_600_000L // 1 free hour for first-time users
+        const val FREE_TIME_BONUS_MS = 21_600_000L // +6 hours per rewarded ad
+        private val freeTimeLock = Any()
         private const val PAOLOCK_PREFIX = "paolock://"
         const val PAOVIP_PREFIX = "PAOVIP1:"
         private const val PAOVIP_URI_PREFIX = "paovip://"
@@ -6128,7 +6220,8 @@ class ServerRepository(context: Context) {
                         else -> "V2Ray • Protected"
                     },
                     pingMs = node.pingMs,
-                    isProtected = node.isProtected
+                    isProtected = node.isProtected,
+                    isVip = isVipServer(node)
                 )
             }
             val payload = RemoteServerResponse(
@@ -6258,6 +6351,9 @@ class ServerRepository(context: Context) {
                                 subtitle = resolvedSub,
                                 pingMs = if (pingMs > 0) pingMs else vipNode.pingMs,
                                 isProtected = true,
+                                isVip = isVip || vipNode.isVip ||
+                                    resolvedName.contains("VIP", ignoreCase = true) ||
+                                    resolvedSub.contains("VIP", ignoreCase = true),
                                 isCustom = isCustom,
                                 expiresAt = itemExpiry ?: vipNode.expiresAt,
                                 lockedDeviceId = itemLockedDevice ?: vipNode.lockedDeviceId
@@ -6289,6 +6385,9 @@ class ServerRepository(context: Context) {
                             subtitle = resolvedSub,
                             pingMs = if (pingMs > 0) pingMs else parsed.pingMs,
                             isProtected = isProtected || parsed.isProtected,
+                            isVip = isVip || parsed.isVip ||
+                                resolvedName.contains("VIP", ignoreCase = true) ||
+                                resolvedSub.contains("VIP", ignoreCase = true),
                             isCustom = isCustom,
                             expiresAt = expiresAt?.trim()?.takeIf { it.isNotBlank() } ?: parsed.expiresAt,
                             lockedDeviceId = lockedDeviceId?.trim()?.uppercase(Locale.US)?.takeIf { it.isNotBlank() }
@@ -6341,6 +6440,10 @@ class ServerRepository(context: Context) {
                     subtitle = info.ifBlank { defaultSub },
                     pingMs = pingMs,
                     isProtected = isProtected,
+                    isVip = isVip ||
+                        name.contains("VIP", ignoreCase = true) ||
+                        info.contains("VIP", ignoreCase = true) ||
+                        network?.contains("VIP", ignoreCase = true) == true,
                     isCustom = isCustom,
                     expiresAt = expiresAt?.trim()?.takeIf { it.isNotBlank() },
                     lockedDeviceId = lockedDeviceId?.trim()?.uppercase(Locale.US)?.takeIf { it.isNotBlank() }
@@ -6395,6 +6498,10 @@ class ServerRepository(context: Context) {
                 subtitle = info.ifBlank { defaultSub },
                 pingMs = pingMs,
                 isProtected = isProtected,
+                isVip = isVip ||
+                    name.contains("VIP", ignoreCase = true) ||
+                    info.contains("VIP", ignoreCase = true) ||
+                    network?.contains("VIP", ignoreCase = true) == true,
                 isCustom = isCustom,
                 expiresAt = expiresAt?.trim()?.takeIf { it.isNotBlank() },
                 lockedDeviceId = lockedDeviceId?.trim()?.uppercase(Locale.US)?.takeIf { it.isNotBlank() }
@@ -6727,26 +6834,36 @@ class ServerRepository(context: Context) {
             return System.currentTimeMillis() > millis
         }
 
+        fun isVipServer(node: ServerNode?): Boolean {
+            if (node == null) return false
+            return node.isVip ||
+                node.name.contains("VIP", ignoreCase = true) ||
+                node.subtitle.contains("VIP", ignoreCase = true)
+        }
+
+        fun formatRemainingTimeHms(remainingMs: Long): String {
+            val totalSeconds = (remainingMs.coerceAtLeast(0L) / 1000L)
+            val hours = totalSeconds / 3600L
+            val minutes = (totalSeconds % 3600L) / 60L
+            val seconds = totalSeconds % 60L
+            return String.format(Locale.US, "%02d:%02d:%02d", hours, minutes, seconds)
+        }
+
         fun formatVipExpirationCountdown(
             rawDate: String?,
-            nowMillis: Long = System.currentTimeMillis(),
-            overrideExpiryMillis: Long? = null
+            nowMillis: Long = System.currentTimeMillis()
         ): VipCountdownStatus? {
             val clean = rawDate?.trim().orEmpty()
-            val targetMs = overrideExpiryMillis ?: clean.takeIf { it.isNotBlank() }?.let { parseExpiryMillis(it) }
-            if (targetMs == null) {
-                if (clean.isBlank()) return null
-                return VipCountdownStatus(
-                    text = "VIP Expires on: $clean",
-                    isExpired = false,
-                    isExpiringSoon = false
-                )
-            }
+            if (clean.isBlank()) return null
+            val targetMs = parseExpiryMillis(clean) ?: return VipCountdownStatus(
+                text = "VIP Expires on: $clean",
+                isExpired = false,
+                isExpiringSoon = false
+            )
             val diff = targetMs - nowMillis
             if (diff <= 0L) {
-                val label = clean.ifBlank { "Expired" }
                 return VipCountdownStatus(
-                    text = "VIP Expired ($label)",
+                    text = "VIP Expired ($clean)",
                     isExpired = true,
                     isExpiringSoon = true
                 )
@@ -7869,9 +7986,13 @@ fun PaoV2RayApp() {
     val connectedSinceMs by VpnRuntimeState.connectedSinceMs.collectAsState()
     val activeServerId by VpnRuntimeState.activeServerId.collectAsState()
     val logs by VpnRuntimeState.logs.collectAsState()
+    val freeRemainingTimeMs by VpnRuntimeState.freeRemainingTimeMs.collectAsState()
     val isRewardedReady by AdMobManager.isRewardedReady.collectAsState()
     val isRewardedLoading by AdMobManager.isRewardedLoading.collectAsState()
-    var expiryRefreshTick by remember { mutableStateOf(0) }
+
+    LaunchedEffect(Unit) {
+        VpnRuntimeState.setFreeRemainingTimeMs(repository.getFreeRemainingTimeMs())
+    }
 
     var servers by remember { mutableStateOf(initialBundle.servers) }
     var selectedServer by remember {
@@ -8086,11 +8207,26 @@ fun PaoV2RayApp() {
             isServerListExpanded = true
             return
         }
-        if (repository.isServerExpired(target)) {
-            val expiry = target.expiresAt?.trim().orEmpty()
-            VpnRuntimeState.appendLog("WARN", "VIP Config expired on $expiry — connection blocked")
-            expiredVipDialogServer = target
-            return
+        if (ServerRepository.isVipServer(target)) {
+            if (repository.isServerExpired(target)) {
+                val expiry = target.expiresAt?.trim().orEmpty()
+                VpnRuntimeState.appendLog("WARN", "VIP Config expired on $expiry — connection blocked")
+                expiredVipDialogServer = target
+                return
+            }
+        } else {
+            val remainingMs = repository.getFreeRemainingTimeMs()
+            VpnRuntimeState.setFreeRemainingTimeMs(remainingMs)
+            if (remainingMs <= 0L) {
+                VpnRuntimeState.setConnectionError("Free server time expired. Watch an ad to add +6 hours.")
+                VpnRuntimeState.appendLog("WARN", "Free server time expired — watch an ad to add +6 hours")
+                Toast.makeText(
+                    context,
+                    "Free time expired! Watch an ad for +6 Hours.",
+                    Toast.LENGTH_LONG
+                ).show()
+                return
+            }
         }
         isDisconnecting = false
         VpnRuntimeState.clearConnectionError()
@@ -8312,28 +8448,52 @@ fun PaoV2RayApp() {
                     isServerListExpanded = true
                     return
                 }
-                if (repository.isServerExpired(target)) {
-                    val expiry = target.expiresAt?.trim().orEmpty()
-                    VpnRuntimeState.appendLog("WARN", "VIP Config expired on $expiry — connection blocked")
-                    expiredVipDialogServer = target
-                    return
+                val isVipTarget = ServerRepository.isVipServer(target)
+                if (isVipTarget) {
+                    if (repository.isServerExpired(target)) {
+                        val expiry = target.expiresAt?.trim().orEmpty()
+                        VpnRuntimeState.appendLog("WARN", "VIP Config expired on $expiry — connection blocked")
+                        expiredVipDialogServer = target
+                        return
+                    }
+                } else {
+                    val remainingMs = repository.getFreeRemainingTimeMs()
+                    VpnRuntimeState.setFreeRemainingTimeMs(remainingMs)
+                    if (remainingMs <= 0L) {
+                        VpnRuntimeState.setConnectionError("Free server time expired. Watch an ad to add +6 hours.")
+                        VpnRuntimeState.appendLog("WARN", "Free server time expired — watch an ad to add +6 hours")
+                        Toast.makeText(
+                            context,
+                            "Free time expired! Watch an ad for +6 Hours.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        return
+                    }
                 }
                 val prepareIntent = VpnService.prepare(context)
                 if (prepareIntent != null) {
                     vpnPermissionLauncher.launch(prepareIntent)
                 } else {
                     startVpnService()
-                    context.findActivity()?.let { AdMobManager.showInterstitialAd(it) }
+                    if (!isVipTarget) {
+                        context.findActivity()?.let { AdMobManager.showInterstitialAd(it) }
+                    }
                 }
             }
             TunnelState.CONNECTING, TunnelState.VERIFYING, TunnelState.CONNECTED -> {
+                val activeOrSelected = activeServerId?.let { id ->
+                    servers.firstOrNull { it.id == id }
+                } ?: selectedServer
+                val isVipActive = ServerRepository.isVipServer(activeOrSelected)
                 stopVpnService()
-                context.findActivity()?.let { AdMobManager.showInterstitialAd(it) }
+                if (!isVipActive) {
+                    context.findActivity()?.let { AdMobManager.showInterstitialAd(it) }
+                }
             }
         }
     }
 
-    fun watchAdForBonusTime(node: ServerNode) {
+    fun watchAdForBonusTime() {
         val activity = context.findActivity()
         if (activity == null) {
             Toast.makeText(context, "Ad is not available right now", Toast.LENGTH_SHORT).show()
@@ -8342,10 +8502,14 @@ fun PaoV2RayApp() {
         AdMobManager.showRewardedAd(
             activity = activity,
             onUserEarnedReward = {
-                repository.addBonusTimeMillis(node, AdMobManager.REWARD_TIME_BONUS_MS)
-                expiryRefreshTick++
-                VpnRuntimeState.appendLog("OK", "+6 Hours added to \${node.name} via Rewarded Ad")
-                Toast.makeText(context, "+6 Hours added to your VPN timer!", Toast.LENGTH_LONG).show()
+                val nextRemaining = repository.addFreeRemainingTimeMs(AdMobManager.REWARD_TIME_BONUS_MS)
+                VpnRuntimeState.setFreeRemainingTimeMs(nextRemaining)
+                VpnRuntimeState.clearConnectionError()
+                VpnRuntimeState.appendLog(
+                    "OK",
+                    "+6 Hours added to Free server timer (Remaining: \${ServerRepository.formatRemainingTimeHms(nextRemaining)})"
+                )
+                Toast.makeText(context, "+6 Hours added to your Free timer!", Toast.LENGTH_LONG).show()
             },
             onAdUnavailable = {
                 Toast.makeText(
@@ -8466,7 +8630,9 @@ fun PaoV2RayApp() {
                         protocolBadge = selectedServer?.protocol?.shortBadge ?: "--",
                         onLatencyClick = { retestLatency() }
                     )
-                    AdaptiveBannerAd()
+                    if (selectedServer != null && !ServerRepository.isVipServer(selectedServer)) {
+                        AdaptiveBannerAd()
+                    }
                 }
             }
         ) { innerPadding ->
@@ -8565,24 +8731,23 @@ fun PaoV2RayApp() {
                             )
 
                             val currentNode = selectedServer
-                            val effectiveExpiryMs = remember(currentNode?.id, currentNode?.expiresAt, expiryRefreshTick) {
-                                repository.getEffectiveExpiryMillis(currentNode)
-                            }
-                            val activeExpiry = currentNode?.expiresAt?.trim().orEmpty()
-                            if (effectiveExpiryMs != null) {
-                                Spacer(modifier = Modifier.height(10.dp))
-                                VipExpirationBanner(
-                                    expiresAt = activeExpiry,
-                                    overrideExpiryMillis = effectiveExpiryMs
-                                )
-                            }
                             if (currentNode != null) {
-                                Spacer(modifier = Modifier.height(8.dp))
-                                WatchAdAddTimeButton(
-                                    isReady = isRewardedReady,
-                                    isLoading = isRewardedLoading,
-                                    onClick = { watchAdForBonusTime(currentNode) }
-                                )
+                                if (ServerRepository.isVipServer(currentNode)) {
+                                    val activeExpiry = currentNode.expiresAt?.trim().orEmpty()
+                                    if (activeExpiry.isNotBlank()) {
+                                        Spacer(modifier = Modifier.height(10.dp))
+                                        VipExpirationBanner(expiresAt = activeExpiry)
+                                    }
+                                } else {
+                                    Spacer(modifier = Modifier.height(10.dp))
+                                    FreeRemainingTimeBanner(remainingTimeMs = freeRemainingTimeMs)
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    WatchAdAddTimeButton(
+                                        isReady = isRewardedReady,
+                                        isLoading = isRewardedLoading,
+                                        onClick = { watchAdForBonusTime() }
+                                    )
+                                }
                             }
                         }
 
@@ -9431,13 +9596,12 @@ private fun formatSessionDuration(totalSeconds: Long): String {
 
 @Composable
 fun VipExpirationBanner(
-    expiresAt: String,
-    overrideExpiryMillis: Long? = null
+    expiresAt: String
 ) {
-    var nowMillis by remember(expiresAt, overrideExpiryMillis) {
+    var nowMillis by remember(expiresAt) {
         mutableStateOf(System.currentTimeMillis())
     }
-    LaunchedEffect(expiresAt, overrideExpiryMillis) {
+    LaunchedEffect(expiresAt) {
         while (true) {
             nowMillis = System.currentTimeMillis()
             delay(15_000L)
@@ -9445,8 +9609,7 @@ fun VipExpirationBanner(
     }
     val status = ServerRepository.formatVipExpirationCountdown(
         rawDate = expiresAt,
-        nowMillis = nowMillis,
-        overrideExpiryMillis = overrideExpiryMillis
+        nowMillis = nowMillis
     ) ?: return
     val accentColor = if (status.isExpired) DisconnectedRed else NeonGreen
     val containerColor = if (status.isExpired) Color(0xFF280D11) else Color(0xFF0A2417)
@@ -9484,6 +9647,56 @@ fun VipExpirationBanner(
                 color = accentColor,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+fun FreeRemainingTimeBanner(
+    remainingTimeMs: Long
+) {
+    val isExpired = remainingTimeMs <= 0L
+    val accentColor = if (isExpired) DisconnectedRed else CyanBadge
+    val containerColor = if (isExpired) Color(0xFF280D11) else Color(0xFF0B1E29)
+    val bannerShape = RoundedCornerShape(14.dp)
+    val formatted = ServerRepository.formatRemainingTimeHms(remainingTimeMs)
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .shadow(
+                elevation = 8.dp,
+                shape = bannerShape,
+                ambientColor = accentColor.copy(alpha = 0.45f),
+                spotColor = accentColor.copy(alpha = 0.45f)
+            ),
+        shape = bannerShape,
+        color = containerColor,
+        border = BorderStroke(1.25.dp, accentColor.copy(alpha = 0.8f))
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Schedule,
+                contentDescription = "Remaining Time",
+                tint = accentColor,
+                modifier = Modifier.size(16.dp)
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = "Remaining Time: $formatted",
+                color = accentColor,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
@@ -9808,14 +10021,23 @@ fun ServerNodeSelectorSection(
                 Spacer(modifier = Modifier.width(12.dp))
 
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = selectedServer?.name ?: "No Server Selected",
-                        color = TextPrimary,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = selectedServer?.name ?: "No Server Selected",
+                            color = TextPrimary,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        if (selectedServer != null && ServerRepository.isVipServer(selectedServer)) {
+                            VipGoldBadge()
+                        }
+                    }
                     if (selectedServer == null) {
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
@@ -10014,14 +10236,23 @@ fun ServerNodeSelectorSection(
                                         Spacer(modifier = Modifier.width(10.dp))
 
                                         Column(modifier = Modifier.weight(1f)) {
-                                            Text(
-                                                text = node.name,
-                                                color = TextPrimary,
-                                                fontSize = 13.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                Text(
+                                                    text = node.name,
+                                                    color = TextPrimary,
+                                                    fontSize = 13.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f, fill = false)
+                                                )
+                                                if (ServerRepository.isVipServer(node)) {
+                                                    VipGoldBadge()
+                                                }
+                                            }
                                         }
 
                                         Spacer(modifier = Modifier.width(6.dp))
@@ -10138,6 +10369,25 @@ fun ServerNodeSelectorSection(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun VipGoldBadge() {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(50))
+            .background(AdminGold.copy(alpha = 0.16f))
+            .border(1.dp, AdminGold.copy(alpha = 0.85f), RoundedCornerShape(50))
+            .padding(horizontal = 6.dp, vertical = 1.5.dp)
+    ) {
+        Text(
+            text = "VIP",
+            color = AdminGold,
+            fontSize = 8.5.sp,
+            fontWeight = FontWeight.ExtraBold,
+            letterSpacing = 0.4.sp
+        )
     }
 }
 

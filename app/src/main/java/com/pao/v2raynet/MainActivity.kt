@@ -259,9 +259,13 @@ fun PaoV2RayApp() {
     val connectedSinceMs by VpnRuntimeState.connectedSinceMs.collectAsState()
     val activeServerId by VpnRuntimeState.activeServerId.collectAsState()
     val logs by VpnRuntimeState.logs.collectAsState()
+    val freeRemainingTimeMs by VpnRuntimeState.freeRemainingTimeMs.collectAsState()
     val isRewardedReady by AdMobManager.isRewardedReady.collectAsState()
     val isRewardedLoading by AdMobManager.isRewardedLoading.collectAsState()
-    var expiryRefreshTick by remember { mutableStateOf(0) }
+
+    LaunchedEffect(Unit) {
+        VpnRuntimeState.setFreeRemainingTimeMs(repository.getFreeRemainingTimeMs())
+    }
 
     var servers by remember { mutableStateOf(initialBundle.servers) }
     var selectedServer by remember {
@@ -476,11 +480,26 @@ fun PaoV2RayApp() {
             isServerListExpanded = true
             return
         }
-        if (repository.isServerExpired(target)) {
-            val expiry = target.expiresAt?.trim().orEmpty()
-            VpnRuntimeState.appendLog("WARN", "VIP Config expired on $expiry — connection blocked")
-            expiredVipDialogServer = target
-            return
+        if (ServerRepository.isVipServer(target)) {
+            if (repository.isServerExpired(target)) {
+                val expiry = target.expiresAt?.trim().orEmpty()
+                VpnRuntimeState.appendLog("WARN", "VIP Config expired on $expiry — connection blocked")
+                expiredVipDialogServer = target
+                return
+            }
+        } else {
+            val remainingMs = repository.getFreeRemainingTimeMs()
+            VpnRuntimeState.setFreeRemainingTimeMs(remainingMs)
+            if (remainingMs <= 0L) {
+                VpnRuntimeState.setConnectionError("Free server time expired. Watch an ad to add +6 hours.")
+                VpnRuntimeState.appendLog("WARN", "Free server time expired — watch an ad to add +6 hours")
+                Toast.makeText(
+                    context,
+                    "Free time expired! Watch an ad for +6 Hours.",
+                    Toast.LENGTH_LONG
+                ).show()
+                return
+            }
         }
         isDisconnecting = false
         VpnRuntimeState.clearConnectionError()
@@ -702,28 +721,52 @@ fun PaoV2RayApp() {
                     isServerListExpanded = true
                     return
                 }
-                if (repository.isServerExpired(target)) {
-                    val expiry = target.expiresAt?.trim().orEmpty()
-                    VpnRuntimeState.appendLog("WARN", "VIP Config expired on $expiry — connection blocked")
-                    expiredVipDialogServer = target
-                    return
+                val isVipTarget = ServerRepository.isVipServer(target)
+                if (isVipTarget) {
+                    if (repository.isServerExpired(target)) {
+                        val expiry = target.expiresAt?.trim().orEmpty()
+                        VpnRuntimeState.appendLog("WARN", "VIP Config expired on $expiry — connection blocked")
+                        expiredVipDialogServer = target
+                        return
+                    }
+                } else {
+                    val remainingMs = repository.getFreeRemainingTimeMs()
+                    VpnRuntimeState.setFreeRemainingTimeMs(remainingMs)
+                    if (remainingMs <= 0L) {
+                        VpnRuntimeState.setConnectionError("Free server time expired. Watch an ad to add +6 hours.")
+                        VpnRuntimeState.appendLog("WARN", "Free server time expired — watch an ad to add +6 hours")
+                        Toast.makeText(
+                            context,
+                            "Free time expired! Watch an ad for +6 Hours.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        return
+                    }
                 }
                 val prepareIntent = VpnService.prepare(context)
                 if (prepareIntent != null) {
                     vpnPermissionLauncher.launch(prepareIntent)
                 } else {
                     startVpnService()
-                    context.findActivity()?.let { AdMobManager.showInterstitialAd(it) }
+                    if (!isVipTarget) {
+                        context.findActivity()?.let { AdMobManager.showInterstitialAd(it) }
+                    }
                 }
             }
             TunnelState.CONNECTING, TunnelState.VERIFYING, TunnelState.CONNECTED -> {
+                val activeOrSelected = activeServerId?.let { id ->
+                    servers.firstOrNull { it.id == id }
+                } ?: selectedServer
+                val isVipActive = ServerRepository.isVipServer(activeOrSelected)
                 stopVpnService()
-                context.findActivity()?.let { AdMobManager.showInterstitialAd(it) }
+                if (!isVipActive) {
+                    context.findActivity()?.let { AdMobManager.showInterstitialAd(it) }
+                }
             }
         }
     }
 
-    fun watchAdForBonusTime(node: ServerNode) {
+    fun watchAdForBonusTime() {
         val activity = context.findActivity()
         if (activity == null) {
             Toast.makeText(context, "Ad is not available right now", Toast.LENGTH_SHORT).show()
@@ -732,10 +775,14 @@ fun PaoV2RayApp() {
         AdMobManager.showRewardedAd(
             activity = activity,
             onUserEarnedReward = {
-                repository.addBonusTimeMillis(node, AdMobManager.REWARD_TIME_BONUS_MS)
-                expiryRefreshTick++
-                VpnRuntimeState.appendLog("OK", "+6 Hours added to ${node.name} via Rewarded Ad")
-                Toast.makeText(context, "+6 Hours added to your VPN timer!", Toast.LENGTH_LONG).show()
+                val nextRemaining = repository.addFreeRemainingTimeMs(AdMobManager.REWARD_TIME_BONUS_MS)
+                VpnRuntimeState.setFreeRemainingTimeMs(nextRemaining)
+                VpnRuntimeState.clearConnectionError()
+                VpnRuntimeState.appendLog(
+                    "OK",
+                    "+6 Hours added to Free server timer (Remaining: ${ServerRepository.formatRemainingTimeHms(nextRemaining)})"
+                )
+                Toast.makeText(context, "+6 Hours added to your Free timer!", Toast.LENGTH_LONG).show()
             },
             onAdUnavailable = {
                 Toast.makeText(
@@ -856,7 +903,9 @@ fun PaoV2RayApp() {
                         protocolBadge = selectedServer?.protocol?.shortBadge ?: "--",
                         onLatencyClick = { retestLatency() }
                     )
-                    AdaptiveBannerAd()
+                    if (selectedServer != null && !ServerRepository.isVipServer(selectedServer)) {
+                        AdaptiveBannerAd()
+                    }
                 }
             }
         ) { innerPadding ->
@@ -955,24 +1004,23 @@ fun PaoV2RayApp() {
                             )
 
                             val currentNode = selectedServer
-                            val effectiveExpiryMs = remember(currentNode?.id, currentNode?.expiresAt, expiryRefreshTick) {
-                                repository.getEffectiveExpiryMillis(currentNode)
-                            }
-                            val activeExpiry = currentNode?.expiresAt?.trim().orEmpty()
-                            if (effectiveExpiryMs != null) {
-                                Spacer(modifier = Modifier.height(10.dp))
-                                VipExpirationBanner(
-                                    expiresAt = activeExpiry,
-                                    overrideExpiryMillis = effectiveExpiryMs
-                                )
-                            }
                             if (currentNode != null) {
-                                Spacer(modifier = Modifier.height(8.dp))
-                                WatchAdAddTimeButton(
-                                    isReady = isRewardedReady,
-                                    isLoading = isRewardedLoading,
-                                    onClick = { watchAdForBonusTime(currentNode) }
-                                )
+                                if (ServerRepository.isVipServer(currentNode)) {
+                                    val activeExpiry = currentNode.expiresAt?.trim().orEmpty()
+                                    if (activeExpiry.isNotBlank()) {
+                                        Spacer(modifier = Modifier.height(10.dp))
+                                        VipExpirationBanner(expiresAt = activeExpiry)
+                                    }
+                                } else {
+                                    Spacer(modifier = Modifier.height(10.dp))
+                                    FreeRemainingTimeBanner(remainingTimeMs = freeRemainingTimeMs)
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    WatchAdAddTimeButton(
+                                        isReady = isRewardedReady,
+                                        isLoading = isRewardedLoading,
+                                        onClick = { watchAdForBonusTime() }
+                                    )
+                                }
                             }
                         }
 
@@ -1821,13 +1869,12 @@ private fun formatSessionDuration(totalSeconds: Long): String {
 
 @Composable
 fun VipExpirationBanner(
-    expiresAt: String,
-    overrideExpiryMillis: Long? = null
+    expiresAt: String
 ) {
-    var nowMillis by remember(expiresAt, overrideExpiryMillis) {
+    var nowMillis by remember(expiresAt) {
         mutableStateOf(System.currentTimeMillis())
     }
-    LaunchedEffect(expiresAt, overrideExpiryMillis) {
+    LaunchedEffect(expiresAt) {
         while (true) {
             nowMillis = System.currentTimeMillis()
             delay(15_000L)
@@ -1835,8 +1882,7 @@ fun VipExpirationBanner(
     }
     val status = ServerRepository.formatVipExpirationCountdown(
         rawDate = expiresAt,
-        nowMillis = nowMillis,
-        overrideExpiryMillis = overrideExpiryMillis
+        nowMillis = nowMillis
     ) ?: return
     val accentColor = if (status.isExpired) DisconnectedRed else NeonGreen
     val containerColor = if (status.isExpired) Color(0xFF280D11) else Color(0xFF0A2417)
@@ -1874,6 +1920,56 @@ fun VipExpirationBanner(
                 color = accentColor,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+fun FreeRemainingTimeBanner(
+    remainingTimeMs: Long
+) {
+    val isExpired = remainingTimeMs <= 0L
+    val accentColor = if (isExpired) DisconnectedRed else CyanBadge
+    val containerColor = if (isExpired) Color(0xFF280D11) else Color(0xFF0B1E29)
+    val bannerShape = RoundedCornerShape(14.dp)
+    val formatted = ServerRepository.formatRemainingTimeHms(remainingTimeMs)
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .shadow(
+                elevation = 8.dp,
+                shape = bannerShape,
+                ambientColor = accentColor.copy(alpha = 0.45f),
+                spotColor = accentColor.copy(alpha = 0.45f)
+            ),
+        shape = bannerShape,
+        color = containerColor,
+        border = BorderStroke(1.25.dp, accentColor.copy(alpha = 0.8f))
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Schedule,
+                contentDescription = "Remaining Time",
+                tint = accentColor,
+                modifier = Modifier.size(16.dp)
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = "Remaining Time: $formatted",
+                color = accentColor,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
@@ -2198,14 +2294,23 @@ fun ServerNodeSelectorSection(
                 Spacer(modifier = Modifier.width(12.dp))
 
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = selectedServer?.name ?: "No Server Selected",
-                        color = TextPrimary,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = selectedServer?.name ?: "No Server Selected",
+                            color = TextPrimary,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        if (selectedServer != null && ServerRepository.isVipServer(selectedServer)) {
+                            VipGoldBadge()
+                        }
+                    }
                     if (selectedServer == null) {
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
@@ -2404,14 +2509,23 @@ fun ServerNodeSelectorSection(
                                         Spacer(modifier = Modifier.width(10.dp))
 
                                         Column(modifier = Modifier.weight(1f)) {
-                                            Text(
-                                                text = node.name,
-                                                color = TextPrimary,
-                                                fontSize = 13.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                Text(
+                                                    text = node.name,
+                                                    color = TextPrimary,
+                                                    fontSize = 13.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f, fill = false)
+                                                )
+                                                if (ServerRepository.isVipServer(node)) {
+                                                    VipGoldBadge()
+                                                }
+                                            }
                                         }
 
                                         Spacer(modifier = Modifier.width(6.dp))
@@ -2528,6 +2642,25 @@ fun ServerNodeSelectorSection(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun VipGoldBadge() {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(50))
+            .background(AdminGold.copy(alpha = 0.16f))
+            .border(1.dp, AdminGold.copy(alpha = 0.85f), RoundedCornerShape(50))
+            .padding(horizontal = 6.dp, vertical = 1.5.dp)
+    ) {
+        Text(
+            text = "VIP",
+            color = AdminGold,
+            fontSize = 8.5.sp,
+            fontWeight = FontWeight.ExtraBold,
+            letterSpacing = 0.4.sp
+        )
     }
 }
 
