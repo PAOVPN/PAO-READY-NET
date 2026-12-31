@@ -716,7 +716,19 @@ object RealLatencyTester {
         return try {
             tempConfig.writeText(configJson.toString(), Charsets.UTF_8)
             try { tempConfig.setReadable(true, false) } catch (_: Throwable) {}
-            val candidates = ZiVpnTunnelManager.buildCliCandidates(binaryFile, tempConfig)
+            val serverHostForConfig = resolvedIp.ifBlank { endpoint.cleanHost }
+            val effectivePortSpec = ZiVpnTunnelManager.resolveEffectivePortSpec(endpoint.portSpec)
+            val effectiveObfs = obfs ?: ZiVpnTunnelManager.DEFAULT_OBFS
+            val helpOutput = ZiVpnTunnelManager.probeHelpOutput(binaryFile, context.cacheDir)
+            val candidates = ZiVpnTunnelManager.buildCliCandidates(
+                binaryFile = binaryFile,
+                configFile = tempConfig,
+                serverAddress = ZiVpnTunnelManager.formatServerAddress(serverHostForConfig, effectivePortSpec),
+                password = password,
+                obfs = effectiveObfs,
+                listenAddress = "$LOCALHOST:$freePort",
+                helpOutput = helpOutput
+            )
             var started = false
             for ((index, cmd) in candidates.withIndex()) {
                 val proc = ProcessBuilder(cmd)
@@ -729,7 +741,7 @@ object RealLatencyTester {
                 process = proc
                 drainThread = drainProcessOutput(proc)
 
-                val listenBudget = remainingMs(deadlineMs).coerceAtMost(3500)
+                val listenBudget = remainingMs(deadlineMs).coerceAtMost(4000)
                 if (waitForLocalPort(LOCALHOST, freePort, listenBudget, proc)) {
                     started = true
                     break

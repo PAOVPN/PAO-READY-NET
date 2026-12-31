@@ -357,7 +357,17 @@ class PaoVpnService : VpnService() {
                         "WARN",
                         "Connectivity check failed (${check.endpoint}): $detail — auto-disconnecting"
                     )
-                    VpnRuntimeState.setConnectionError(VpnRuntimeState.CONNECTION_FAILED_MESSAGE)
+                    val errorMessage = if (node.protocol == VpnProtocol.ZIVPN) {
+                        val ziOut = ziVpnTunnelManager?.getLastDiagnosticOutput()?.takeIf { it.isNotBlank() }
+                        if (ziOut != null) {
+                            "ZiVPN HTTP 204 failed ($detail): $ziOut"
+                        } else {
+                            "ZiVPN HTTP 204 failed ($detail)"
+                        }
+                    } else {
+                        VpnRuntimeState.CONNECTION_FAILED_MESSAGE
+                    }
+                    VpnRuntimeState.setConnectionError(errorMessage)
                     stopAllTunnels(userInitiated = false, preserveError = true)
                     stopForegroundCompat()
                     stopSelf()
@@ -441,7 +451,13 @@ class PaoVpnService : VpnService() {
                 if (activeAutoReconnectEnabled && wasSessionConnected && !userRequestedStop) {
                     scheduleAutoReconnect("Tunnel error: ${t.javaClass.simpleName}")
                 } else {
-                    VpnRuntimeState.setConnectionError(VpnRuntimeState.CONNECTION_FAILED_MESSAGE)
+                    val errorMessage = if (node.protocol == VpnProtocol.ZIVPN) {
+                        t.message?.trim()?.takeIf { it.isNotBlank() }
+                            ?: buildThrowableSummary(t)
+                    } else {
+                        VpnRuntimeState.CONNECTION_FAILED_MESSAGE
+                    }
+                    VpnRuntimeState.setConnectionError(errorMessage)
                     stopAllTunnels(userInitiated = false, preserveError = true)
                     stopForegroundCompat()
                     stopSelf()
@@ -671,12 +687,15 @@ class PaoVpnService : VpnService() {
 
         val cleanExclude = excludeServerIp?.trim()?.takeIf { it.isNotBlank() }
         if (cleanExclude != null) {
+            var excludedViaApi = false
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                builder.addRoute("0.0.0.0", 0)
                 try {
                     val addr = InetAddress.getByName(cleanExclude)
                     val prefixLen = if (addr is Inet4Address) 32 else 128
-                    builder.excludeRoute(IpPrefix(addr, prefixLen))
+                    val prefix = IpPrefix(addr, prefixLen)
+                    builder.addRoute("0.0.0.0", 0)
+                    builder.excludeRoute(prefix)
+                    excludedViaApi = true
                     VpnRuntimeState.appendLog(
                         "ZIVPN",
                         "Excluded VPS IP $cleanExclude/$prefixLen from VPN TUN route (excludeRoute)"
@@ -684,10 +703,11 @@ class PaoVpnService : VpnService() {
                 } catch (t: Throwable) {
                     VpnRuntimeState.appendLog(
                         "WARN",
-                        "excludeRoute($cleanExclude) warning: ${buildThrowableSummary(t)}"
+                        "excludeRoute($cleanExclude) failed, falling back to CIDR complement routes: ${buildThrowableSummary(t)}"
                     )
                 }
-            } else {
+            }
+            if (!excludedViaApi) {
                 val complementRoutes = ZiVpnTunnelManager.computeIpv4ComplementRoutes(cleanExclude)
                 complementRoutes.forEach { (netIp, prefixLen) ->
                     builder.addRoute(netIp, prefixLen)

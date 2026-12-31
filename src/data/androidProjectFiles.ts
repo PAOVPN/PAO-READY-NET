@@ -3370,21 +3370,16 @@ import java.net.Socket
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Manages ZiVPN UDP (\`zahidbd2/udp-zivpn\` modified Hysteria v1 core) tunnels using the native
- * \`libhysteria.so\` binary extracted into \`applicationInfo.nativeLibraryDir\`:
- * 1. Writes \`zivpn_client.json\` in \`cacheDir\` in official ZiVPN UDP format:
- *    - \`server\`: \`IP:6000-19999\` (defaults to \`6000-19999\` if a single port or blank is supplied;
- *      uses pre-resolved IP so Go's static binary never fails \`/etc/resolv.conf\` DNS lookups on Android)
- *    - \`protocol\`: \`"udp"\`
- *    - \`obfs\`: user-supplied obfs string, defaulting to \`"zivpn"\` when blank
- *    - \`auth\` & \`auth_str\`: password (both keys included for compatibility)
- *    - \`insecure\`: \`true\`
- *    - \`up_mbps\` / \`down_mbps\`: \`100\`
- *    - \`socks5\`: \`{ "listen": "127.0.0.1:10808", "disable_udp": false }\`
- * 2. Executes \`\${applicationInfo.nativeLibraryDir}/libhysteria.so -c <config> client\` (with
- *    automatic fallback to \`client -c <config>\` or \`--config <config>\` if CLI flags differ) using
- *    Android-safe \`HOME\`, \`TMPDIR\`, and \`SSL_CERT_DIR\` environment variables.
- * 3. Streams process output (stdout + stderr) into [VpnRuntimeState] Developer Logs.
+ * Manages ZiVPN UDP (\`zahidbd2/udp-zivpn\` / \`libuz.so\` modified Hysteria core) tunnels using the
+ * native \`libhysteria.so\` binary extracted into \`applicationInfo.nativeLibraryDir\`:
+ * 1. Probes \`libhysteria.so -h\` (and \`--help\` / \`client -h\`) at runtime to detect whether the
+ *    bundled binary uses direct CLI flags (\`--server\`/\`-s\`, \`--key\`/\`-k\`, \`--obfs\`/\`-o\`,
+ *    \`--listen\`/\`-l\`) or JSON config mode (\`-c\`/\`--config\` with \`zivpn_client.json\`).
+ * 2. Captures all \`stdout\` and \`stderr\` output into a bounded buffer and streams lines into
+ *    [VpnRuntimeState] Developer Logs with password redaction.
+ * 3. Waits up to 4 seconds for \`127.0.0.1:10808\` to accept connections; on early exit or timeout,
+ *    throws a detailed error containing the exact exit code and captured process output so the
+ *    connection error banner displays the real failure reason on screen.
  * 4. Provides VPS IP resolution & IPv4 CIDR exclusion helpers so VPN TUN never loops
  *    ZiVPN UDP packets back into \`tun0\`.
  */
@@ -3400,12 +3395,18 @@ class ZiVpnTunnelManager(private val vpnService: VpnService) {
     var resolvedServerIp: String? = null
         private set
 
+    @Volatile
+    private var lastOutputSnapshot: String = ""
+
     private val running = AtomicBoolean(false)
 
     fun isAlive(): Boolean = running.get() && (hysteriaProcess?.isAlive == true)
 
+    fun getLastDiagnosticOutput(): String = lastOutputSnapshot
+
     fun start(node: ServerNode, preResolvedIp: String? = null) {
         stop()
+        lastOutputSnapshot = ""
 
         val endpoint = parseEndpoint(node.host, node.portRange, node.port)
         if (endpoint.cleanHost.isBlank()) {
@@ -3426,6 +3427,8 @@ class ZiVpnTunnelManager(private val vpnService: VpnService) {
         resolvedServerIp = targetIp
 
         val serverHostForConfig = targetIp ?: endpoint.cleanHost
+        val serverAddress = formatServerAddress(serverHostForConfig, effectivePortSpec)
+        val listenAddress = "\${ConfigGenerator.LOCAL_SOCKS_HOST}:\${ConfigGenerator.LOCAL_SOCKS_PORT}"
         val binaryFile = resolveHysteriaBinary(vpnService.applicationInfo.nativeLibraryDir)
 
         val configFile = writeClientConfig(
@@ -3435,16 +3438,36 @@ class ZiVpnTunnelManager(private val vpnService: VpnService) {
             password = password
         )
 
-        val candidates = buildCliCandidates(binaryFile, configFile)
-        var lastError: Throwable? = null
+        val helpOutput = probeHelpOutput(binaryFile, vpnService.cacheDir)
+        if (helpOutput.isNotBlank()) {
+            val helpSnippet = helpOutput
+                .lineSequence()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .take(12)
+                .joinToString(" | ")
+                .take(600)
+            VpnRuntimeState.appendLog("ZIVPN", "$HYSTERIA_BINARY_NAME -h: $helpSnippet")
+        } else {
+            VpnRuntimeState.appendLog("ZIVPN", "$HYSTERIA_BINARY_NAME -h returned no output")
+        }
+
+        val candidates = buildCliCandidates(
+            binaryFile = binaryFile,
+            configFile = configFile,
+            serverAddress = serverAddress,
+            password = password,
+            obfs = effectiveObfs,
+            listenAddress = listenAddress,
+            helpOutput = helpOutput
+        )
+        var lastError: IllegalStateException? = null
 
         for ((index, cmd) in candidates.withIndex()) {
-            val argsSummary = cmd.drop(1).joinToString(" ") { arg ->
-                if (arg == configFile.absolutePath) configFile.name else arg
-            }
+            val cmdSummary = formatCommandForLog(cmd, configFile, password)
             VpnRuntimeState.appendLog(
                 "ZIVPN",
-                "Starting $HYSTERIA_BINARY_NAME $argsSummary (server=\${formatServerAddress(serverHostForConfig, effectivePortSpec)}, protocol=udp, obfs=$effectiveObfs)"
+                "Starting [\${index + 1}/\${candidates.size}] $cmdSummary (server=$serverAddress, obfs=$effectiveObfs)"
             )
 
             val process = try {
@@ -3466,17 +3489,18 @@ class ZiVpnTunnelManager(private val vpnService: VpnService) {
             running.set(true)
 
             val recentOutput = StringBuilder()
-            logThread = Thread({
+            val readerThread = Thread({
                 try {
                     process.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
                         var line = reader.readLine()
                         while (line != null) {
-                            val trimmed = line.trim()
+                            val trimmed = redactSecrets(line.trim(), password)
                             if (trimmed.isNotEmpty()) {
                                 synchronized(recentOutput) {
-                                    if (recentOutput.length < 1024) {
+                                    if (recentOutput.length < MAX_CAPTURED_OUTPUT_CHARS) {
                                         if (recentOutput.isNotEmpty()) recentOutput.append(" | ")
                                         recentOutput.append(trimmed)
+                                        lastOutputSnapshot = recentOutput.toString()
                                     }
                                 }
                                 VpnRuntimeState.appendLog("ZIVPN", trimmed)
@@ -3490,9 +3514,16 @@ class ZiVpnTunnelManager(private val vpnService: VpnService) {
                 isDaemon = true
                 start()
             }
+            logThread = readerThread
 
             try {
-                waitForSocksListener(process, recentOutput)
+                waitForSocksListener(
+                    process = process,
+                    recentOutput = recentOutput,
+                    readerThread = readerThread,
+                    helpOutput = helpOutput,
+                    cmdSummary = cmdSummary
+                )
                 return
             } catch (err: IllegalStateException) {
                 lastError = err
@@ -3504,7 +3535,7 @@ class ZiVpnTunnelManager(private val vpnService: VpnService) {
                 }
                 VpnRuntimeState.appendLog(
                     "ZIVPN",
-                    "CLI flags rejected by $HYSTERIA_BINARY_NAME, retrying alternate ZiVPN flag order..."
+                    "CLI flags rejected by $HYSTERIA_BINARY_NAME, retrying next supported mode..."
                 )
             }
         }
@@ -3542,17 +3573,29 @@ class ZiVpnTunnelManager(private val vpnService: VpnService) {
         return configFile
     }
 
-    private fun waitForSocksListener(process: Process, recentOutput: StringBuilder) {
-        repeat(80) {
+    private fun waitForSocksListener(
+        process: Process,
+        recentOutput: StringBuilder,
+        readerThread: Thread,
+        helpOutput: String,
+        cmdSummary: String
+    ) {
+        val deadlineMs = System.currentTimeMillis() + SOCKS_WAIT_TIMEOUT_MS
+        while (System.currentTimeMillis() < deadlineMs) {
             if (!process.isAlive) {
+                try {
+                    readerThread.join(350L)
+                } catch (_: InterruptedException) {
+                }
                 val exitCode = try {
                     process.exitValue()
                 } catch (_: Throwable) {
                     -1
                 }
-                val errText = synchronized(recentOutput) { recentOutput.toString() }
+                val errText = synchronized(recentOutput) { recentOutput.toString().trim() }
+                val detail = buildDiagnosticDetail(errText, helpOutput)
                 throw IllegalStateException(
-                    "$HYSTERIA_BINARY_NAME exited early (code=$exitCode)\${if (errText.isNotBlank()) ": $errText" else ""}"
+                    "$HYSTERIA_BINARY_NAME exited (code=$exitCode) [$cmdSummary]: $detail"
                 )
             }
             val ready = try {
@@ -3563,7 +3606,7 @@ class ZiVpnTunnelManager(private val vpnService: VpnService) {
                             ConfigGenerator.LOCAL_SOCKS_HOST,
                             ConfigGenerator.LOCAL_SOCKS_PORT
                         ),
-                        120
+                        100
                     )
                 }
                 true
@@ -3577,11 +3620,39 @@ class ZiVpnTunnelManager(private val vpnService: VpnService) {
                 )
                 return
             }
-            Thread.sleep(120L)
+            Thread.sleep(100L)
         }
+        try {
+            readerThread.join(200L)
+        } catch (_: InterruptedException) {
+        }
+        val stateNote = if (process.isAlive) {
+            "still running"
+        } else {
+            val code = try { process.exitValue() } catch (_: Throwable) { -1 }
+            "exit code=$code"
+        }
+        val errText = synchronized(recentOutput) { recentOutput.toString().trim() }
+        val detail = buildDiagnosticDetail(errText, helpOutput)
         throw IllegalStateException(
-            "Timed out waiting for $HYSTERIA_BINARY_NAME SOCKS5 on \${ConfigGenerator.LOCAL_SOCKS_HOST}:\${ConfigGenerator.LOCAL_SOCKS_PORT}"
+            "ZiVPN timeout (4s, $stateNote) on \${ConfigGenerator.LOCAL_SOCKS_HOST}:\${ConfigGenerator.LOCAL_SOCKS_PORT} [$cmdSummary]: $detail"
         )
+    }
+
+    private fun buildDiagnosticDetail(errText: String, helpOutput: String): String {
+        if (errText.isNotBlank()) return errText.take(MAX_BANNER_ERROR_CHARS)
+        val helpSummary = helpOutput
+            .lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .take(8)
+            .joinToString(" | ")
+            .take(MAX_BANNER_ERROR_CHARS)
+        return if (helpSummary.isNotBlank()) {
+            "no process output; -h: $helpSummary"
+        } else {
+            "no stdout/stderr output from $HYSTERIA_BINARY_NAME"
+        }
     }
 
     fun stop() {
@@ -3618,6 +3689,10 @@ class ZiVpnTunnelManager(private val vpnService: VpnService) {
         const val DEFAULT_OBFS = "zivpn"
         const val DEFAULT_UP_MBPS = 100
         const val DEFAULT_DOWN_MBPS = 100
+        const val SOCKS_WAIT_TIMEOUT_MS = 4000L
+        private const val HELP_PROBE_TIMEOUT_MS = 2000L
+        private const val MAX_CAPTURED_OUTPUT_CHARS = 4096
+        private const val MAX_BANNER_ERROR_CHARS = 900
 
         /**
          * Resolves and verifies \`libhysteria.so\` inside \`applicationInfo.nativeLibraryDir\`.
@@ -3665,14 +3740,192 @@ class ZiVpnTunnelManager(private val vpnService: VpnService) {
         }
 
         /**
-         * Returns the CLI argument list candidates for ZiVPN-compatible \`libhysteria.so\`:
-         * prefers \`-c <config> client\`, then falls back to \`client -c <config>\` and \`--config <config>\`.
+         * Probes \`libhysteria.so -h\` (falling back to \`--help\`, plus \`client -h\` when a \`client\`
+         * subcommand exists) so startup automatically selects the exact flags supported by the
+         * bundled binary.
          */
-        fun buildCliCandidates(binaryFile: File, configFile: File): List<List<String>> = listOf(
-            listOf(binaryFile.absolutePath, "-c", configFile.absolutePath, "client"),
-            listOf(binaryFile.absolutePath, "client", "-c", configFile.absolutePath),
-            listOf(binaryFile.absolutePath, "--config", configFile.absolutePath)
-        )
+        fun probeHelpOutput(binaryFile: File, cacheDir: File): String {
+            var output = runQuickHelpCommand(listOf(binaryFile.absolutePath, "-h"), cacheDir)
+            if (output.isBlank()) {
+                output = runQuickHelpCommand(listOf(binaryFile.absolutePath, "--help"), cacheDir)
+            }
+            if (hasSubcommand(output, "client") && !hasAnyFlag(output, listOf("--server", "-s", "-c", "--config"))) {
+                val clientHelp = runQuickHelpCommand(listOf(binaryFile.absolutePath, "client", "-h"), cacheDir)
+                if (clientHelp.isNotBlank()) {
+                    output = "$output\\n$clientHelp"
+                }
+            }
+            return output.trim()
+        }
+
+        private fun runQuickHelpCommand(cmd: List<String>, cacheDir: File): String {
+            var proc: Process? = null
+            return try {
+                proc = ProcessBuilder(cmd)
+                    .directory(cacheDir)
+                    .redirectErrorStream(true)
+                    .apply { configureAndroidGoEnv(environment(), cacheDir) }
+                    .start()
+
+                val buf = StringBuilder()
+                val reader = Thread({
+                    try {
+                        proc.inputStream.bufferedReader(Charsets.UTF_8).use { r ->
+                            var line = r.readLine()
+                            while (line != null && buf.length < MAX_CAPTURED_OUTPUT_CHARS) {
+                                if (buf.isNotEmpty()) buf.append('\\n')
+                                buf.append(line)
+                                line = r.readLine()
+                            }
+                        }
+                    } catch (_: Throwable) {
+                    }
+                }, "zivpn-help-probe").apply {
+                    isDaemon = true
+                    start()
+                }
+
+                val deadline = System.currentTimeMillis() + HELP_PROBE_TIMEOUT_MS
+                while (proc.isAlive && System.currentTimeMillis() < deadline) {
+                    Thread.sleep(50L)
+                }
+                if (proc.isAlive) {
+                    proc.destroy()
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && proc.isAlive) {
+                        proc.destroyForcibly()
+                    }
+                }
+                try { reader.join(250L) } catch (_: InterruptedException) {}
+                buf.toString().trim()
+            } catch (_: Throwable) {
+                ""
+            } finally {
+                try {
+                    if (proc != null && proc.isAlive) {
+                        proc.destroy()
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && proc.isAlive) {
+                            proc.destroyForcibly()
+                        }
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+        }
+
+        private fun hasFlag(help: String, flag: String): Boolean {
+            if (help.isBlank()) return false
+            val regex = Regex("(^|[\\\\s,\\\\[|(])\${Regex.escape(flag)}(?=[\\\\s=,\\\\]|):]|$)", RegexOption.MULTILINE)
+            return regex.containsMatchIn(help)
+        }
+
+        private fun hasAnyFlag(help: String, flags: List<String>): Boolean =
+            flags.any { hasFlag(help, it) }
+
+        private fun hasSubcommand(help: String, name: String): Boolean {
+            if (help.isBlank()) return false
+            val regex = Regex("(?im)^\\\\s*\${Regex.escape(name)}(\\\\s+|$)")
+            return regex.containsMatchIn(help)
+        }
+
+        /**
+         * Builds prioritized, deduplicated CLI invocations based on runtime \`libhysteria.so -h\`
+         * output, supporting both direct CLI mode (\`--server\`/\`-s\`, \`--key\`/\`-k\`, \`--obfs\`/\`-o\`,
+         * \`--listen\`/\`-l\`) and JSON config mode (\`-c\`/\`--config zivpn_client.json\`).
+         */
+        fun buildCliCandidates(
+            binaryFile: File,
+            configFile: File,
+            serverAddress: String,
+            password: String,
+            obfs: String,
+            listenAddress: String,
+            helpOutput: String = ""
+        ): List<List<String>> {
+            val bin = binaryFile.absolutePath
+            val cfg = configFile.absolutePath
+            val candidates = LinkedHashSet<List<String>>()
+
+            if (helpOutput.isNotBlank()) {
+                val serverFlag = listOf("--server", "-s").firstOrNull { hasFlag(helpOutput, it) }
+                val keyFlag = listOf("--key", "--auth_str", "--auth", "--password", "-k").firstOrNull { hasFlag(helpOutput, it) }
+                val obfsFlag = listOf("--obfs", "-o").firstOrNull { hasFlag(helpOutput, it) }
+                val listenFlag = listOf("--listen", "--socks5", "--socks", "-l").firstOrNull { hasFlag(helpOutput, it) }
+                val configFlag = listOf("--config", "-c").firstOrNull { hasFlag(helpOutput, it) }
+                val hasClientSub = hasSubcommand(helpOutput, "client")
+
+                if (serverFlag != null && listenFlag != null) {
+                    val directArgs = mutableListOf(bin, serverFlag, serverAddress)
+                    if (keyFlag != null) {
+                        directArgs.add(keyFlag)
+                        directArgs.add(password)
+                    }
+                    if (obfsFlag != null && obfs.isNotBlank()) {
+                        directArgs.add(obfsFlag)
+                        directArgs.add(obfs)
+                    }
+                    directArgs.add(listenFlag)
+                    directArgs.add(listenAddress)
+                    candidates.add(directArgs)
+
+                    if (hasClientSub) {
+                        val subDirect = mutableListOf(bin, "client")
+                        subDirect.addAll(directArgs.drop(1))
+                        candidates.add(subDirect)
+                    }
+                }
+
+                if (configFlag != null) {
+                    if (hasClientSub) {
+                        candidates.add(listOf(bin, "client", configFlag, cfg))
+                        candidates.add(listOf(bin, configFlag, cfg, "client"))
+                    }
+                    candidates.add(listOf(bin, configFlag, cfg))
+                }
+            }
+
+            // Standard direct CLI fallbacks (libuz.so / direct-flag udp-zivpn forks)
+            candidates.add(
+                listOf(bin, "--server", serverAddress, "--key", password, "--obfs", obfs, "--listen", listenAddress)
+            )
+            candidates.add(
+                listOf(bin, "-s", serverAddress, "-k", password, "-o", obfs, "-l", listenAddress)
+            )
+
+            // Standard JSON config mode fallbacks
+            candidates.add(listOf(bin, "-c", cfg, "client"))
+            candidates.add(listOf(bin, "client", "-c", cfg))
+            candidates.add(listOf(bin, "-c", cfg))
+            candidates.add(listOf(bin, "--config", cfg))
+
+            return candidates.toList()
+        }
+
+        fun formatCommandForLog(cmd: List<String>, configFile: File, password: String): String {
+            val secretFlags = setOf("--key", "-k", "--auth", "--auth_str", "--password")
+            val out = mutableListOf<String>()
+            var maskNext = false
+            for ((idx, arg) in cmd.withIndex()) {
+                when {
+                    idx == 0 -> out.add(HYSTERIA_BINARY_NAME)
+                    maskNext -> {
+                        out.add("***")
+                        maskNext = false
+                    }
+                    arg in secretFlags -> {
+                        out.add(arg)
+                        maskNext = true
+                    }
+                    arg == configFile.absolutePath -> out.add(configFile.name)
+                    else -> out.add(redactSecrets(arg, password))
+                }
+            }
+            return out.joinToString(" ")
+        }
+
+        fun redactSecrets(text: String, password: String): String {
+            if (text.isBlank() || password.length < 4) return text
+            return text.replace(password, "***")
+        }
 
         fun isCliFlagError(output: String): Boolean {
             if (output.isBlank()) return false
@@ -3681,7 +3934,11 @@ class ZiVpnTunnelManager(private val vpnService: VpnService) {
                 lower.contains("unknown flag") ||
                 lower.contains("unknown command") ||
                 lower.contains("flag provided but not defined") ||
-                lower.contains("usage:")
+                lower.contains("invalid option") ||
+                lower.contains("unrecognized option") ||
+                lower.contains("no such option") ||
+                lower.contains("usage:") ||
+                lower.contains("available commands:")
         }
 
         /**
@@ -3834,10 +4091,14 @@ class ZiVpnTunnelManager(private val vpnService: VpnService) {
 
         /**
          * Resolves a hostname or IP literal to a clean IP string (preferring IPv4).
+         * Returns literal IPv4 addresses immediately without blocking on DNS.
          */
         fun resolveServerIp(host: String): String? {
             val clean = host.trim().trimStart('[').trimEnd(']')
             if (clean.isBlank()) return null
+            if (clean.matches(Regex("^\\\\d{1,3}(\\\\.\\\\d{1,3}){3}$"))) {
+                return clean
+            }
             return try {
                 val all = InetAddress.getAllByName(clean)
                 val chosen = all.firstOrNull { it is Inet4Address } ?: all.firstOrNull()
@@ -4598,7 +4859,19 @@ object RealLatencyTester {
         return try {
             tempConfig.writeText(configJson.toString(), Charsets.UTF_8)
             try { tempConfig.setReadable(true, false) } catch (_: Throwable) {}
-            val candidates = ZiVpnTunnelManager.buildCliCandidates(binaryFile, tempConfig)
+            val serverHostForConfig = resolvedIp.ifBlank { endpoint.cleanHost }
+            val effectivePortSpec = ZiVpnTunnelManager.resolveEffectivePortSpec(endpoint.portSpec)
+            val effectiveObfs = obfs ?: ZiVpnTunnelManager.DEFAULT_OBFS
+            val helpOutput = ZiVpnTunnelManager.probeHelpOutput(binaryFile, context.cacheDir)
+            val candidates = ZiVpnTunnelManager.buildCliCandidates(
+                binaryFile = binaryFile,
+                configFile = tempConfig,
+                serverAddress = ZiVpnTunnelManager.formatServerAddress(serverHostForConfig, effectivePortSpec),
+                password = password,
+                obfs = effectiveObfs,
+                listenAddress = "$LOCALHOST:$freePort",
+                helpOutput = helpOutput
+            )
             var started = false
             for ((index, cmd) in candidates.withIndex()) {
                 val proc = ProcessBuilder(cmd)
@@ -4611,7 +4884,7 @@ object RealLatencyTester {
                 process = proc
                 drainThread = drainProcessOutput(proc)
 
-                val listenBudget = remainingMs(deadlineMs).coerceAtMost(3500)
+                val listenBudget = remainingMs(deadlineMs).coerceAtMost(4000)
                 if (waitForLocalPort(LOCALHOST, freePort, listenBudget, proc)) {
                     started = true
                     break
@@ -5088,7 +5361,17 @@ class PaoVpnService : VpnService() {
                         "WARN",
                         "Connectivity check failed (\${check.endpoint}): $detail — auto-disconnecting"
                     )
-                    VpnRuntimeState.setConnectionError(VpnRuntimeState.CONNECTION_FAILED_MESSAGE)
+                    val errorMessage = if (node.protocol == VpnProtocol.ZIVPN) {
+                        val ziOut = ziVpnTunnelManager?.getLastDiagnosticOutput()?.takeIf { it.isNotBlank() }
+                        if (ziOut != null) {
+                            "ZiVPN HTTP 204 failed ($detail): $ziOut"
+                        } else {
+                            "ZiVPN HTTP 204 failed ($detail)"
+                        }
+                    } else {
+                        VpnRuntimeState.CONNECTION_FAILED_MESSAGE
+                    }
+                    VpnRuntimeState.setConnectionError(errorMessage)
                     stopAllTunnels(userInitiated = false, preserveError = true)
                     stopForegroundCompat()
                     stopSelf()
@@ -5172,7 +5455,13 @@ class PaoVpnService : VpnService() {
                 if (activeAutoReconnectEnabled && wasSessionConnected && !userRequestedStop) {
                     scheduleAutoReconnect("Tunnel error: \${t.javaClass.simpleName}")
                 } else {
-                    VpnRuntimeState.setConnectionError(VpnRuntimeState.CONNECTION_FAILED_MESSAGE)
+                    val errorMessage = if (node.protocol == VpnProtocol.ZIVPN) {
+                        t.message?.trim()?.takeIf { it.isNotBlank() }
+                            ?: buildThrowableSummary(t)
+                    } else {
+                        VpnRuntimeState.CONNECTION_FAILED_MESSAGE
+                    }
+                    VpnRuntimeState.setConnectionError(errorMessage)
                     stopAllTunnels(userInitiated = false, preserveError = true)
                     stopForegroundCompat()
                     stopSelf()
@@ -5402,12 +5691,15 @@ class PaoVpnService : VpnService() {
 
         val cleanExclude = excludeServerIp?.trim()?.takeIf { it.isNotBlank() }
         if (cleanExclude != null) {
+            var excludedViaApi = false
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                builder.addRoute("0.0.0.0", 0)
                 try {
                     val addr = InetAddress.getByName(cleanExclude)
                     val prefixLen = if (addr is Inet4Address) 32 else 128
-                    builder.excludeRoute(IpPrefix(addr, prefixLen))
+                    val prefix = IpPrefix(addr, prefixLen)
+                    builder.addRoute("0.0.0.0", 0)
+                    builder.excludeRoute(prefix)
+                    excludedViaApi = true
                     VpnRuntimeState.appendLog(
                         "ZIVPN",
                         "Excluded VPS IP $cleanExclude/$prefixLen from VPN TUN route (excludeRoute)"
@@ -5415,10 +5707,11 @@ class PaoVpnService : VpnService() {
                 } catch (t: Throwable) {
                     VpnRuntimeState.appendLog(
                         "WARN",
-                        "excludeRoute($cleanExclude) warning: \${buildThrowableSummary(t)}"
+                        "excludeRoute($cleanExclude) failed, falling back to CIDR complement routes: \${buildThrowableSummary(t)}"
                     )
                 }
-            } else {
+            }
+            if (!excludedViaApi) {
                 val complementRoutes = ZiVpnTunnelManager.computeIpv4ComplementRoutes(cleanExclude)
                 complementRoutes.forEach { (netIp, prefixLen) ->
                     builder.addRoute(netIp, prefixLen)
