@@ -28,13 +28,13 @@ jobs:
         run: |
           mkdir -p app/libs
           for TAG in "v24.11.30" "v26.6.1" "v25.10.15"; do
-            if curl -fsSL -o app/libs/libv2ray.aar "https://github.com{TAG}/libv2ray.aar"; then
+            if curl -fsSL -o app/libs/libv2ray.aar "https://github.com/2dust/AndroidLibXrayLite/releases/download/${TAG}/libv2ray.aar"; then
               echo "Downloaded AndroidLibXrayLite ${TAG}"
               break
             fi
           done
           if [ ! -s app/libs/libv2ray.aar ]; then
-            curl -fsSL -o app/libs/libv2ray.aar "https://github.com"
+            curl -fsSL -o app/libs/libv2ray.aar "https://github.com/2dust/AndroidLibXrayLite/releases/latest/download/libv2ray.aar"
           fi
           ls -lh app/libs/libv2ray.aar
 
@@ -49,9 +49,10 @@ jobs:
           echo "Using ndk-build at: $NDK_BUILD"
 
           rm -rf /tmp/hev-socks5-tunnel
-          git clone --depth 1 --recursive https://github.com /tmp/hev-socks5-tunnel
+          git clone --depth 1 --recursive https://github.com/heiher/hev-socks5-tunnel.git /tmp/hev-socks5-tunnel
           cd /tmp/hev-socks5-tunnel
 
+          # Ensure Android.mk / hev-jni.c match hev.htproxy.TProxyService
           sed -i 's|hev/sockstun|hev/htproxy|g' Android.mk src/hev-jni.c || true
           grep -n -C 2 "PKGNAME\|CLSNAME\|TProxyStartService\|TProxyStopService\|TProxyGetStats" Android.mk src/hev-jni.c || true
 
@@ -86,7 +87,7 @@ jobs:
           echo "Using NDK LLVM bin at: $NDK_BIN"
 
           rm -rf /tmp/dnstt
-          git clone https://bamsoftware.com /tmp/dnstt
+          git clone https://www.bamsoftware.com/git/dnstt.git /tmp/dnstt
           cd /tmp/dnstt/dnstt-client
 
           build_dnstt() {
@@ -96,11 +97,12 @@ jobs:
             local CC_BIN="$4"
             local OUT_DIR="$GITHUB_WORKSPACE/app/src/main/jniLibs/$ABI"
             mkdir -p "$OUT_DIR"
-            echo "Building libdnstt.so for $ABI"
+            echo "Building libdnstt.so for $ABI (GOARCH=$GOARCH GOARM=$GOARM_ENV CC=$(basename "$CC_BIN"))..."
             CGO_ENABLED=1 CC="$CC_BIN" GOOS=android GOARCH="$GOARCH" GOARM="$GOARM_ENV" \
-              go build -trimpath -ldflags="-s -w" -o "$OUT_DIR/libdnstt.so"
+              go build -trimpath -ldflags="-s -w" -o "$OUT_DIR/libdnstt.so" .
             chmod 755 "$OUT_DIR/libdnstt.so"
             ls -lh "$OUT_DIR/libdnstt.so"
+            file "$OUT_DIR/libdnstt.so" || true
           }
 
           build_dnstt "arm64-v8a" "arm64" "" "$NDK_BIN/aarch64-linux-android24-clang"
@@ -108,13 +110,43 @@ jobs:
           build_dnstt "x86_64" "amd64" "" "$NDK_BIN/x86_64-linux-android24-clang"
           build_dnstt "x86" "386" "" "$NDK_BIN/i686-linux-android24-clang"
 
-      - name: Copy prebuilt ZIVPN client binaries
+      - name: Download ZiVPN-compatible libhysteria.so (zahidbd2/udp-zivpn)
         run: |
-          mkdir -p "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a"
-          cp -f "$GITHUB_WORKSPACE/libhysteria.so" "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libhysteria.so"
-          cp -f "$GITHUB_WORKSPACE/libload.so" "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libload.so"
-          chmod 755 "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/"*.so
-          ls -lh "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/"
+          set -euo pipefail
+          FALLBACK_TAG="udp-zivpn_1.4.9"
+          LATEST_TAG=$(curl -fsSL "https://api.github.com/repos/zahidbd2/udp-zivpn/releases/latest" \
+            | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)
+          RELEASE_TAG="${LATEST_TAG:-$FALLBACK_TAG}"
+          echo "Using zahidbd2/udp-zivpn release tag: ${RELEASE_TAG} (fallback: ${FALLBACK_TAG})"
+
+          download_zivpn() {
+            local ABI="$1"
+            local ASSET="$2"
+            local OUT_DIR="$GITHUB_WORKSPACE/app/src/main/jniLibs/$ABI"
+            local OUT_FILE="$OUT_DIR/libhysteria.so"
+            mkdir -p "$OUT_DIR"
+
+            local URL_PRIMARY="https://github.com/zahidbd2/udp-zivpn/releases/download/${RELEASE_TAG}/${ASSET}"
+            local URL_FALLBACK="https://github.com/zahidbd2/udp-zivpn/releases/download/${FALLBACK_TAG}/${ASSET}"
+
+            echo "Downloading ${ASSET} -> jniLibs/${ABI}/libhysteria.so"
+            if ! curl -fsSL -L -o "$OUT_FILE" "$URL_PRIMARY"; then
+              echo "Primary download failed (${URL_PRIMARY}), trying fallback (${URL_FALLBACK})..."
+              curl -fsSL -L -o "$OUT_FILE" "$URL_FALLBACK"
+            fi
+
+            chmod 755 "$OUT_FILE"
+            test -s "$OUT_FILE"
+            ls -lh "$OUT_FILE"
+            file "$OUT_FILE" || true
+          }
+
+          download_zivpn "arm64-v8a" "udp-zivpn-linux-arm64"
+          download_zivpn "armeabi-v7a" "udp-zivpn-linux-arm"
+          download_zivpn "x86_64" "udp-zivpn-linux-amd64"
+
+          # Log supported CLI flags from the x86_64 binary for CI diagnostics
+          timeout 2 "$GITHUB_WORKSPACE/app/src/main/jniLibs/x86_64/libhysteria.so" --help 2>&1 || true
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
