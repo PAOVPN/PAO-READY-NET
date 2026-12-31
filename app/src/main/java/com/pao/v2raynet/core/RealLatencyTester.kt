@@ -717,10 +717,19 @@ object RealLatencyTester {
             tempConfig.writeText(configJson.toString(), Charsets.UTF_8)
             try { tempConfig.setReadable(true, false) } catch (_: Throwable) {}
             val helpOutput = ZiVpnTunnelManager.probeHelpOutput(binaryFile, context.filesDir)
+            val scan = ZiVpnTunnelManager.scanBinaryStrings(binaryFile)
+            val effectivePortSpec = ZiVpnTunnelManager.resolveEffectivePortSpec(endpoint.portSpec)
+            val serverAddr = ZiVpnTunnelManager.formatServerAddress(
+                resolvedIp.ifBlank { endpoint.cleanHost },
+                effectivePortSpec
+            )
             val candidates = ZiVpnTunnelManager.buildCliCandidates(
                 binaryFile = binaryFile,
                 configFile = tempConfig,
-                helpOutput = helpOutput
+                helpOutput = helpOutput,
+                serverAddress = serverAddr,
+                inlineConfigJson = configJson.toString(),
+                discoveredSubcommand = scan.discoveredSubcommand
             )
             var started = false
             for ((index, cmd) in candidates.withIndex()) {

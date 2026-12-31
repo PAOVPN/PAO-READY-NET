@@ -93,8 +93,20 @@ class ZiVpnTunnelManager(private val vpnService: VpnService) {
             password = password
         )
 
+        val binaryScan = scanBinaryStrings(binaryFile)
         val helpOutput = probeHelpOutput(binaryFile, vpnService.filesDir)
-        lastHelpOutput = helpOutput
+        val combinedHelpAndHints = buildString {
+            if (helpOutput.isNotBlank()) {
+                append(helpOutput)
+            } else {
+                append("(empty output from $HYSTERIA_BINARY_NAME -h)")
+            }
+            if (binaryScan.hintText.isNotBlank()) {
+                append("\n\n=== BINARY STRINGS (near wtf!!!No Idea / ZIVPN) ===\n")
+                append(binaryScan.hintText)
+            }
+        }
+        lastHelpOutput = combinedHelpAndHints
         if (helpOutput.isNotBlank()) {
             val helpSnippet = helpOutput
                 .lineSequence()
@@ -107,11 +119,21 @@ class ZiVpnTunnelManager(private val vpnService: VpnService) {
         } else {
             VpnRuntimeState.appendLog("ZIVPN", "$HYSTERIA_BINARY_NAME -h returned no output")
         }
+        if (binaryScan.discoveredSubcommand != null) {
+            VpnRuntimeState.appendLog(
+                "ZIVPN",
+                "Binary scan detected candidate subcommand: ${binaryScan.discoveredSubcommand}"
+            )
+        }
 
+        val jsonContent = configFile.readText(Charsets.UTF_8)
         val candidates = buildCliCandidates(
             binaryFile = binaryFile,
             configFile = configFile,
-            helpOutput = helpOutput
+            helpOutput = helpOutput,
+            serverAddress = serverAddress,
+            inlineConfigJson = jsonContent,
+            discoveredSubcommand = binaryScan.discoveredSubcommand
         )
         val transcript = StringBuilder()
         var lastError: ZiVpnExecutionException? = null
@@ -181,7 +203,7 @@ class ZiVpnTunnelManager(private val vpnService: VpnService) {
                     process = process,
                     recentOutput = recentOutput,
                     readerThread = readerThread,
-                    helpOutput = helpOutput,
+                    helpOutput = combinedHelpAndHints,
                     cmdSummary = cmdSummary
                 )
                 return
@@ -246,7 +268,6 @@ class ZiVpnTunnelManager(private val vpnService: VpnService) {
 
         val redacted = json.deepCopy().apply {
             addProperty("auth", "***")
-            addProperty("auth_str", "***")
         }
         VpnRuntimeState.appendLog("ZIVPN", "Generated ${configFile.absolutePath}: $redacted")
         return configFile
@@ -504,47 +525,175 @@ class ZiVpnTunnelManager(private val vpnService: VpnService) {
             return regex.containsMatchIn(help)
         }
 
+        data class BinaryScanResult(
+            val hintText: String,
+            val discoveredSubcommand: String?
+        )
+
+        @Volatile
+        private var cachedBinaryScanKey: String? = null
+
+        @Volatile
+        private var cachedBinaryScanResult: BinaryScanResult? = null
+
         /**
-         * Builds prioritized, deduplicated Hysteria v1 / ZiVPN 1.5.0 config-mode invocations
-         * using `zivpn_client.json` (no `-s/-k/-o/-l` direct CLI flags).
+         * Scans `libhysteria.so` bytes in streaming 256KB chunks (with overlap) for printable ASCII
+         * strings around `"wtf!!!No Idea"`, `"UDP tunneling from ZIVPN"`, and Go CLI usage cues.
+         */
+        fun scanBinaryStrings(binaryFile: File): BinaryScanResult {
+            val key = "${binaryFile.absolutePath}:${binaryFile.length()}:${binaryFile.lastModified()}"
+            if (cachedBinaryScanKey == key && cachedBinaryScanResult != null) {
+                return cachedBinaryScanResult!!
+            }
+
+            val anchors = listOf(
+                "wtf!!!No Idea",
+                "UDP tunneling from ZIVPN",
+                "Authors: ZI",
+                "Usage of "
+            )
+            val collected = LinkedHashSet<String>()
+            var discoveredSub: String? = null
+            val chunkSize = 256 * 1024
+            val overlap = 2048
+
+            try {
+                val carry = ByteArray(overlap)
+                var carryLen = 0
+                val readBuf = ByteArray(chunkSize)
+                binaryFile.inputStream().use { inp ->
+                    while (true) {
+                        val n = inp.read(readBuf)
+                        if (n <= 0) break
+                        val total = carryLen + n
+                        val window = ByteArray(total)
+                        if (carryLen > 0) System.arraycopy(carry, 0, window, 0, carryLen)
+                        System.arraycopy(readBuf, 0, window, carryLen, n)
+
+                        val text = String(window, Charsets.ISO_8859_1)
+                        for (anchor in anchors) {
+                            var searchFrom = 0
+                            while (collected.size < 60) {
+                                val idx = text.indexOf(anchor, searchFrom, ignoreCase = false)
+                                if (idx < 0) break
+                                val start = (idx - 320).coerceAtLeast(0)
+                                val end = (idx + anchor.length + 480).coerceAtMost(window.size)
+                                val strings = extractPrintableRuns(window, start, end)
+                                for (s in strings) {
+                                    if (collected.size >= 60) break
+                                    if (s.length in 3..140) {
+                                        collected.add(s)
+                                        if (discoveredSub == null) {
+                                            val candidate = s.trim()
+                                            if (candidate.matches(Regex("^[a-z][a-z0-9_-]{2,15}$")) &&
+                                                candidate !in setOf("udp", "tcp", "true", "false", "json", "http", "https", "info", "warn", "error", "fatal", "debug", "socks", "socks5", "config", "server")
+                                            ) {
+                                                if (anchor == "wtf!!!No Idea" || candidate in setOf("zivpn", "hy", "uz", "run", "start", "tunnel", "proxy", "connect")) {
+                                                    discoveredSub = candidate
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                searchFrom = idx + anchor.length
+                            }
+                        }
+
+                        if (n >= overlap) {
+                            System.arraycopy(readBuf, n - overlap, carry, 0, overlap)
+                            carryLen = overlap
+                        } else {
+                            val keep = total.coerceAtMost(overlap)
+                            System.arraycopy(window, total - keep, carry, 0, keep)
+                            carryLen = keep
+                        }
+                        if (collected.size >= 60) break
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+
+            val result = BinaryScanResult(
+                hintText = collected.joinToString("\n"),
+                discoveredSubcommand = discoveredSub
+            )
+            cachedBinaryScanKey = key
+            cachedBinaryScanResult = result
+            return result
+        }
+
+        private fun extractPrintableRuns(bytes: ByteArray, from: Int, to: Int): List<String> {
+            val out = mutableListOf<String>()
+            val cur = StringBuilder()
+            for (i in from until to) {
+                val b = bytes[i].toInt() and 0xFF
+                if (b in 0x20..0x7E) {
+                    cur.append(b.toChar())
+                } else {
+                    if (cur.length >= 4) {
+                        out.add(cur.toString().trim())
+                    }
+                    cur.setLength(0)
+                }
+            }
+            if (cur.length >= 4) {
+                out.add(cur.toString().trim())
+            }
+            return out
+        }
+
+        /**
+         * Builds prioritized, deduplicated ZIVPN 1.5.0 (`libuz.so` / `Authors: ZI`) invocation
+         * patterns in exact order:
+         * - Pattern A: `libhysteria.so -c <zivpn_client.json>` (root default, no `client` subcommand)
+         * - Pattern B: `libhysteria.so --config <zivpn_client.json>`
+         * - Pattern C: `libhysteria.so zivpn -c <zivpn_client.json>`
+         * - Pattern D: Discovered subcommand (if scanned from binary) and inline JSON (`-s`/`--config`)
+         *   variants, followed by legacy `client` subcommand fallbacks.
          */
         fun buildCliCandidates(
             binaryFile: File,
             configFile: File,
-            helpOutput: String = ""
+            helpOutput: String = "",
+            serverAddress: String = "",
+            inlineConfigJson: String = "",
+            discoveredSubcommand: String? = null
         ): List<List<String>> {
             val bin = binaryFile.absolutePath
             val cfg = configFile.absolutePath
             val candidates = LinkedHashSet<List<String>>()
 
-            if (helpOutput.isNotBlank()) {
-                val hasShortConfig = hasFlag(helpOutput, "-c")
-                val hasLongConfig = hasFlag(helpOutput, "--config")
-                val hasClientSub = hasSubcommand(helpOutput, "client")
+            // Pattern A: ZIVPN 1.5.0 / libuz.so standard (-c directly on root command)
+            candidates.add(listOf(bin, "-c", cfg))
+            // Pattern B: --config directly on root command
+            candidates.add(listOf(bin, "--config", cfg))
+            // Pattern C: zivpn subcommand with -c
+            candidates.add(listOf(bin, "zivpn", "-c", cfg))
 
-                if (hasShortConfig) {
-                    if (hasClientSub) {
-                        candidates.add(listOf(bin, "client", "-c", cfg))
-                        candidates.add(listOf(bin, "-c", cfg, "client"))
-                    }
-                    candidates.add(listOf(bin, "-c", cfg))
+            // Pattern D: Binary-discovered subcommand & inline JSON config variants
+            val sub = discoveredSubcommand?.trim()?.takeIf { it.isNotBlank() && it != "zivpn" && it != "client" }
+            if (sub != null) {
+                candidates.add(listOf(bin, sub, "-c", cfg))
+                candidates.add(listOf(bin, sub, "--config", cfg))
+            }
+            val compactJson = inlineConfigJson.trim()
+            if (compactJson.isNotBlank()) {
+                if (serverAddress.isNotBlank()) {
+                    candidates.add(listOf(bin, "-s", serverAddress, "--config", compactJson))
                 }
-                if (hasLongConfig) {
-                    if (hasClientSub) {
-                        candidates.add(listOf(bin, "client", "--config", cfg))
-                        candidates.add(listOf(bin, "--config", cfg, "client"))
-                    }
-                    candidates.add(listOf(bin, "--config", cfg))
-                }
+                candidates.add(listOf(bin, "--config", compactJson))
+                candidates.add(listOf(bin, "-c", compactJson))
             }
 
-            // Hysteria v1 / ZIVPN 1.5.0 standard config-mode invocations
+            // Legacy Hysteria v1 subcommand fallbacks (tried only if A-D reject flags/mode)
+            if (helpOutput.isNotBlank() && hasSubcommand(helpOutput, "client")) {
+                candidates.add(listOf(bin, "client", "-c", cfg))
+                candidates.add(listOf(bin, "-c", cfg, "client"))
+            }
             candidates.add(listOf(bin, "client", "-c", cfg))
             candidates.add(listOf(bin, "-c", cfg, "client"))
             candidates.add(listOf(bin, "client", "--config", cfg))
             candidates.add(listOf(bin, "--config", cfg, "client"))
-            candidates.add(listOf(bin, "-c", cfg))
-            candidates.add(listOf(bin, "--config", cfg))
 
             return candidates.toList()
         }
@@ -565,6 +714,7 @@ class ZiVpnTunnelManager(private val vpnService: VpnService) {
                         maskNext = true
                     }
                     arg == configFile.absolutePath -> out.add(configFile.name)
+                    arg.trimStart().startsWith("{") -> out.add("<inline-json>")
                     else -> out.add(redactSecrets(arg, password))
                 }
             }
@@ -579,7 +729,10 @@ class ZiVpnTunnelManager(private val vpnService: VpnService) {
         fun isCliFlagError(output: String): Boolean {
             if (output.isBlank()) return false
             val lower = output.lowercase()
-            return lower.contains("unknown shorthand flag") ||
+            return lower.contains("wtf!!!no idea") ||
+                lower.contains("wtf!") ||
+                lower.contains("no idea") ||
+                lower.contains("unknown shorthand flag") ||
                 lower.contains("unknown flag") ||
                 lower.contains("unknown command") ||
                 lower.contains("flag provided but not defined") ||
@@ -610,12 +763,10 @@ class ZiVpnTunnelManager(private val vpnService: VpnService) {
         const val DEFAULT_RECV_WINDOW = 33554432
 
         /**
-         * Builds the exact Hysteria v1 / ZiVPN 1.5.0 client JSON configuration:
+         * Builds the exact ZiVPN 1.5.0 (`zahidbd2/udp-zivpn`) client JSON configuration:
          * - `server`: `"<IP>:6000-19999"`
-         * - `protocol`: `"udp"`
          * - `obfs`: `"zivpn"` (defaults to `"zivpn"` when blank)
-         * - `auth` & `auth_str`: `"<password>"`
-         * - `up_mbps` / `down_mbps`: `100`
+         * - `auth`: `"<password>"`
          * - `socks5`: `{ "listen": "127.0.0.1:10808" }`
          * - `insecure`: `true`
          * - `recv_window_conn`: `131072`, `recv_window`: `33554432`
@@ -633,12 +784,8 @@ class ZiVpnTunnelManager(private val vpnService: VpnService) {
             val cleanPassword = password.trim()
             return JsonObject().apply {
                 addProperty("server", formatServerAddress(serverHost, effectivePortSpec))
-                addProperty("protocol", "udp")
                 addProperty("obfs", cleanObfs)
                 addProperty("auth", cleanPassword)
-                addProperty("auth_str", cleanPassword)
-                addProperty("up_mbps", DEFAULT_UP_MBPS)
-                addProperty("down_mbps", DEFAULT_DOWN_MBPS)
                 add("socks5", JsonObject().apply {
                     addProperty("listen", "$listenHost:$listenPort")
                 })
