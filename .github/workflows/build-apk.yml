@@ -122,6 +122,12 @@ jobs:
           fi
           chmod +x gradlew
 
+      - name: Remove legacy files before build
+        run: |
+          rm -f app/src/main/java/com/pao/v2raynet/core/ZiVpnTunnelManager.kt
+          rm -f app/src/main/jniLibs/*/libhysteria.so
+          rm -f app/src/main/assets/zivpn_client.json
+
       - name: Build Debug APK
         run: ./gradlew assembleDebug --no-daemon --stacktrace
 
