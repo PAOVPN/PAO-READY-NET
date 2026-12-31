@@ -57,6 +57,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
@@ -251,6 +252,8 @@ fun PaoV2RayApp() {
     val verifiedLatencyMs by VpnRuntimeState.verifiedLatencyMs.collectAsState()
     val isTestingLatency by VpnRuntimeState.isTestingLatency.collectAsState()
     val connectionError by VpnRuntimeState.connectionError.collectAsState()
+    val diagnosticError by VpnRuntimeState.diagnosticError.collectAsState()
+    var showDiagnosticDialog by remember { mutableStateOf(false) }
     val connectedSinceMs by VpnRuntimeState.connectedSinceMs.collectAsState()
     val activeServerId by VpnRuntimeState.activeServerId.collectAsState()
     val logs by VpnRuntimeState.logs.collectAsState()
@@ -370,9 +373,15 @@ fun PaoV2RayApp() {
         }
     }
 
+    LaunchedEffect(diagnosticError) {
+        if (diagnosticError != null) {
+            showDiagnosticDialog = true
+        }
+    }
+
     LaunchedEffect(connectionError) {
         val err = connectionError
-        if (!err.isNullOrBlank()) {
+        if (!err.isNullOrBlank() && diagnosticError == null) {
             Toast.makeText(context, err, Toast.LENGTH_LONG).show()
         }
     }
@@ -942,7 +951,13 @@ fun PaoV2RayApp() {
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .clip(RoundedCornerShape(12.dp))
-                                        .clickable { VpnRuntimeState.clearConnectionError() },
+                                        .clickable {
+                                            if (diagnosticError != null) {
+                                                showDiagnosticDialog = true
+                                            } else {
+                                                VpnRuntimeState.clearConnectionError()
+                                            }
+                                        },
                                     shape = RoundedCornerShape(12.dp),
                                     color = Color(0xFF280D11),
                                     border = BorderStroke(1.dp, DisconnectedRed.copy(alpha = 0.75f))
@@ -983,6 +998,29 @@ fun PaoV2RayApp() {
                 }
             }
         }
+    }
+
+    if (showDiagnosticDialog && diagnosticError != null) {
+        ZiVpnDiagnosticDialog(
+            diagnostic = diagnosticError!!,
+            onCopyAll = {
+                val diag = diagnosticError!!
+                val fullText = buildString {
+                    appendLine(diag.title)
+                    appendLine("Command: ${diag.command}")
+                    appendLine("Status: ${diag.exitStatus}")
+                    appendLine()
+                    appendLine("=== PROCESS OUTPUT (STDERR / STDOUT) ===")
+                    appendLine(diag.processOutput)
+                    appendLine()
+                    appendLine("=== libhysteria.so -h ===")
+                    appendLine(diag.helpOutput)
+                }
+                clipboard.setText(AnnotatedString(fullText))
+                Toast.makeText(context, "Diagnostic log copied", Toast.LENGTH_SHORT).show()
+            },
+            onDismiss = { showDiagnosticDialog = false }
+        )
     }
 
     if (expiredVipDialogServer != null) {
@@ -5599,6 +5637,143 @@ fun VipExpiredDialog(
                 )
                 Spacer(modifier = Modifier.width(6.dp))
                 Text("Telegram Support", fontWeight = FontWeight.ExtraBold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Close", color = TextSecondary)
+            }
+        }
+    )
+}
+
+@Composable
+fun ZiVpnDiagnosticDialog(
+    diagnostic: com.pao.v2raynet.core.TunnelDiagnosticError,
+    onCopyAll: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = CardSurface,
+        titleContentColor = TextPrimary,
+        textContentColor = TextSecondary,
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = Icons.Rounded.Warning,
+                    contentDescription = null,
+                    tint = DisconnectedRed,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = diagnostic.title,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 15.sp
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 420.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = BgDeep,
+                    border = BorderStroke(1.dp, DisconnectedRed.copy(alpha = 0.45f))
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = diagnostic.exitStatus,
+                            color = DisconnectedRed,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = diagnostic.command,
+                            color = TextSecondary,
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+                }
+
+                Text(
+                    text = "STDERR / STDOUT",
+                    color = NeonGreen,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.ExtraBold
+                )
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = BgDeep,
+                    border = BorderStroke(1.dp, BorderSubtle)
+                ) {
+                    SelectionContainer {
+                        Text(
+                            text = diagnostic.processOutput,
+                            color = Color(0xFFFFC1C1),
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            lineHeight = 14.sp,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(10.dp)
+                        )
+                    }
+                }
+
+                Text(
+                    text = "libhysteria.so -h",
+                    color = CyanBadge,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.ExtraBold
+                )
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = BgDeep,
+                    border = BorderStroke(1.dp, BorderSubtle)
+                ) {
+                    SelectionContainer {
+                        Text(
+                            text = diagnostic.helpOutput,
+                            color = TextPrimary,
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            lineHeight = 14.sp,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(10.dp)
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onCopyAll,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = NeonGreen,
+                    contentColor = BgDeep
+                )
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.ContentCopy,
+                    contentDescription = null,
+                    modifier = Modifier.size(15.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Copy Log", fontWeight = FontWeight.ExtraBold)
             }
         },
         dismissButton = {

@@ -28,6 +28,14 @@ data class TrafficSnapshot(
     val speedUpBps: Long = 0L
 )
 
+data class TunnelDiagnosticError(
+    val title: String,
+    val command: String,
+    val exitStatus: String,
+    val processOutput: String,
+    val helpOutput: String
+)
+
 /**
  * Process-wide reactive bridge between PaoVpnService and Jetpack Compose UI.
  */
@@ -49,6 +57,9 @@ object VpnRuntimeState {
 
     private val _connectionError = MutableStateFlow<String?>(null)
     val connectionError: StateFlow<String?> = _connectionError.asStateFlow()
+
+    private val _diagnosticError = MutableStateFlow<TunnelDiagnosticError?>(null)
+    val diagnosticError: StateFlow<TunnelDiagnosticError?> = _diagnosticError.asStateFlow()
 
     private val _connectedSinceMs = MutableStateFlow(0L)
     val connectedSinceMs: StateFlow<Long> = _connectedSinceMs.asStateFlow()
@@ -75,9 +86,11 @@ object VpnRuntimeState {
             }
             TunnelState.VERIFYING -> {
                 _connectionError.value = null
+                _diagnosticError.value = null
             }
             TunnelState.CONNECTED -> {
                 _connectionError.value = null
+                _diagnosticError.value = null
                 if (_connectedSinceMs.value == 0L) {
                     _connectedSinceMs.value = System.currentTimeMillis()
                 }
@@ -100,6 +113,14 @@ object VpnRuntimeState {
 
     fun clearConnectionError() {
         _connectionError.value = null
+    }
+
+    fun setDiagnosticError(error: TunnelDiagnosticError?) {
+        _diagnosticError.value = error
+    }
+
+    fun clearDiagnosticError() {
+        _diagnosticError.value = null
     }
 
     fun setActiveServerId(serverId: String?) {

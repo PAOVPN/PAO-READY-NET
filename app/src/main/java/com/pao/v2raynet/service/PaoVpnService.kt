@@ -23,8 +23,10 @@ import com.pao.v2raynet.core.RealLatencyTester
 import com.pao.v2raynet.core.SecurityGuard
 import com.pao.v2raynet.core.SlowDnsTunnelManager
 import com.pao.v2raynet.core.SshWsTunnelManager
+import com.pao.v2raynet.core.TunnelDiagnosticError
 import com.pao.v2raynet.core.TunnelState
 import com.pao.v2raynet.core.VpnRuntimeState
+import com.pao.v2raynet.core.ZiVpnExecutionException
 import com.pao.v2raynet.core.ZiVpnTunnelManager
 import com.pao.v2raynet.data.ServerNode
 import com.pao.v2raynet.data.VpnProtocol
@@ -359,11 +361,17 @@ class PaoVpnService : VpnService() {
                     )
                     val errorMessage = if (node.protocol == VpnProtocol.ZIVPN) {
                         val ziOut = ziVpnTunnelManager?.getLastDiagnosticOutput()?.takeIf { it.isNotBlank() }
-                        if (ziOut != null) {
-                            "ZiVPN HTTP 204 failed ($detail): $ziOut"
-                        } else {
-                            "ZiVPN HTTP 204 failed ($detail)"
-                        }
+                        val ziHelp = ziVpnTunnelManager?.getLastHelpOutput()?.takeIf { it.isNotBlank() }
+                        VpnRuntimeState.setDiagnosticError(
+                            TunnelDiagnosticError(
+                                title = "ZiVPN HTTP 204 Failed",
+                                command = "HTTP 204 check via 127.0.0.1:10808",
+                                exitStatus = detail,
+                                processOutput = ziOut ?: "(no stdout/stderr output)",
+                                helpOutput = ziHelp ?: "(empty output from libhysteria.so -h)"
+                            )
+                        )
+                        "ZiVPN HTTP 204 failed — tap for full log"
                     } else {
                         VpnRuntimeState.CONNECTION_FAILED_MESSAGE
                     }
@@ -451,11 +459,16 @@ class PaoVpnService : VpnService() {
                 if (activeAutoReconnectEnabled && wasSessionConnected && !userRequestedStop) {
                     scheduleAutoReconnect("Tunnel error: ${t.javaClass.simpleName}")
                 } else {
-                    val errorMessage = if (node.protocol == VpnProtocol.ZIVPN) {
-                        t.message?.trim()?.takeIf { it.isNotBlank() }
-                            ?: buildThrowableSummary(t)
-                    } else {
-                        VpnRuntimeState.CONNECTION_FAILED_MESSAGE
+                    val errorMessage = when {
+                        t is ZiVpnExecutionException -> {
+                            VpnRuntimeState.setDiagnosticError(t.diagnostic)
+                            "${t.message ?: "ZiVPN failed"} — tap for full log"
+                        }
+                        node.protocol == VpnProtocol.ZIVPN -> {
+                            t.message?.trim()?.takeIf { it.isNotBlank() }
+                                ?: buildThrowableSummary(t)
+                        }
+                        else -> VpnRuntimeState.CONNECTION_FAILED_MESSAGE
                     }
                     VpnRuntimeState.setConnectionError(errorMessage)
                     stopAllTunnels(userInitiated = false, preserveError = true)
