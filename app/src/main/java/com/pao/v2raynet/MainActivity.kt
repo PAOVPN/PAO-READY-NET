@@ -4550,10 +4550,15 @@ fun ImportVipConfigDialog(
                 context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
                     .orEmpty()
             }.onSuccess { text ->
-                rawInput = text.trim()
-                errorMsg = null
+                val trimmed = text.trim()
+                rawInput = trimmed
+                errorMsg = if (trimmed.startsWith(ServerRepository.PAOVIP_PREFIX)) {
+                    null
+                } else {
+                    ServerRepository.INVALID_VIP_KEY_ERROR
+                }
             }.onFailure {
-                errorMsg = "Failed to read selected .pao / .vip file"
+                errorMsg = ServerRepository.INVALID_VIP_KEY_ERROR
             }
         }
     }
@@ -4661,7 +4666,7 @@ fun ImportVipConfigDialog(
                         rawInput = it
                         errorMsg = null
                     },
-                    label = { Text("Encrypted VIP Payload (PAOVIP1:... or .pao/.vip content)", color = TextSecondary, fontSize = 11.sp) },
+                    label = { Text("Encrypted VIP Key (PAOVIP1:...)", color = TextSecondary, fontSize = 11.sp) },
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = NeonGreen,
                         unfocusedBorderColor = BorderSubtle,
@@ -4690,7 +4695,7 @@ fun ImportVipConfigDialog(
                     result.onSuccess { res ->
                         onImported(res)
                     }.onFailure { err ->
-                        errorMsg = err.localizedMessage ?: "Failed to decrypt VIP config"
+                        errorMsg = err.localizedMessage ?: ServerRepository.INVALID_VIP_KEY_ERROR
                     }
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = NeonGreen, contentColor = BgDeep)

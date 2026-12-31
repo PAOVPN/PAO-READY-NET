@@ -56,6 +56,7 @@ import {
   formatVipExpirationCountdown,
   getOrCreateWebDeviceId,
   importConfigTextAsync,
+  INVALID_VIP_KEY_ERROR,
   importVipConfig,
   isDateExpired,
   isSupportedProtocol,
@@ -474,11 +475,11 @@ export function PaoVpnPhonePreview() {
     event.target.value = '';
     if (!file) return;
     try {
-      const text = await file.text();
-      setVipImportInput(text.trim());
-      setVipImportError(null);
+      const text = (await file.text()).trim();
+      setVipImportInput(text);
+      setVipImportError(text.startsWith('PAOVIP1:') ? null : INVALID_VIP_KEY_ERROR);
     } catch {
-      setVipImportError('Failed to read .pao / .vip file');
+      setVipImportError(INVALID_VIP_KEY_ERROR);
     }
   };
 
@@ -3039,7 +3040,7 @@ export function PaoVpnPhonePreview() {
                     setVipImportInput(e.target.value);
                     setVipImportError(null);
                   }}
-                  placeholder="PAOVIP1:... or .pao / .vip file payload"
+                  placeholder="PAOVIP1:... (encrypted VIP key from Admin only)"
                   className="mt-2.5 w-full rounded-xl bg-[#0B1015] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none p-2.5 text-[11px] font-mono text-slate-100 placeholder:text-slate-600"
                 />
                 {vipImportError && (

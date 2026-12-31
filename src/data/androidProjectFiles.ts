@@ -6401,8 +6401,10 @@ class ServerRepository(context: Context) {
         private const val KEY_WAKE_LOCK_ENABLED = "wake_lock_enabled"
         private const val KEY_AUTO_RECONNECT_ENABLED = "auto_reconnect_enabled"
         private const val PAOLOCK_PREFIX = "paolock://"
-        private const val PAOVIP_PREFIX = "PAOVIP1:"
+        const val PAOVIP_PREFIX = "PAOVIP1:"
         private const val PAOVIP_URI_PREFIX = "paovip://"
+        const val INVALID_VIP_KEY_ERROR =
+            "Invalid VIP Key: Only official PAOVIP1 encrypted keys from Admin are allowed."
 
         fun resolveDefaultUpdateUrl(): String = SecurityGuard.resolveUpdateEndpoint()
         const val DEFAULT_VERSION = "v4"
@@ -7005,108 +7007,71 @@ class ServerRepository(context: Context) {
 
         fun importVipConfig(rawContent: String, currentDeviceId: String): Result<VipImportResult> {
             val trimmed = rawContent.trim()
-            if (trimmed.isBlank()) {
-                return Result.failure(IllegalArgumentException("VIP config file or text is empty"))
+            if (trimmed.isBlank() || !trimmed.startsWith(PAOVIP_PREFIX)) {
+                return Result.failure(IllegalArgumentException(INVALID_VIP_KEY_ERROR))
             }
 
-            if (trimmed.startsWith(PAOVIP_PREFIX, ignoreCase = true) ||
-                trimmed.startsWith(PAOVIP_URI_PREFIX, ignoreCase = true)
-            ) {
-                return try {
-                    val encodedPayload = when {
-                        trimmed.startsWith(PAOVIP_PREFIX, ignoreCase = true) ->
-                            trimmed.substring(PAOVIP_PREFIX.length).trim()
-                        else ->
-                            trimmed.substring(PAOVIP_URI_PREFIX.length).trim()
-                    }
-                    val rawBytes = decodeBase64BytesFlexible(encodedPayload)
-                    if (rawBytes.size <= 12) {
-                        return Result.failure(IllegalArgumentException("Corrupted encrypted VIP config payload"))
-                    }
-                    val iv = rawBytes.copyOfRange(0, 12)
-                    val ciphertext = rawBytes.copyOfRange(12, rawBytes.size)
-                    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-                    cipher.init(Cipher.DECRYPT_MODE, lockKeySpec(), GCMParameterSpec(128, iv))
-                    val decryptedJson = String(cipher.doFinal(ciphertext), Charsets.UTF_8)
-                    val envelope = staticGson.fromJson(decryptedJson, VipConfigEnvelope::class.java)
-                        ?: return Result.failure(IllegalArgumentException("Invalid decrypted VIP config envelope"))
+            return try {
+                val encodedPayload = trimmed.substring(PAOVIP_PREFIX.length).trim()
+                if (encodedPayload.isBlank()) {
+                    return Result.failure(IllegalArgumentException(INVALID_VIP_KEY_ERROR))
+                }
+                val rawBytes = decodeBase64BytesFlexible(encodedPayload)
+                if (rawBytes.size <= 12) {
+                    return Result.failure(IllegalArgumentException(INVALID_VIP_KEY_ERROR))
+                }
+                val iv = rawBytes.copyOfRange(0, 12)
+                val ciphertext = rawBytes.copyOfRange(12, rawBytes.size)
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.DECRYPT_MODE, lockKeySpec(), GCMParameterSpec(128, iv))
+                val decryptedJson = String(cipher.doFinal(ciphertext), Charsets.UTF_8)
+                val envelope = staticGson.fromJson(decryptedJson, VipConfigEnvelope::class.java)
+                    ?: return Result.failure(IllegalArgumentException(INVALID_VIP_KEY_ERROR))
 
-                    val targetId = envelope.targetDeviceId?.trim()?.uppercase()?.ifBlank { null }
-                    if (targetId != null && !targetId.equals(currentDeviceId.trim(), ignoreCase = true)) {
-                        return Result.failure(
-                            IllegalStateException(
-                                "This VIP Config is locked to Device ID $targetId (Your ID: $currentDeviceId)"
-                            )
-                        )
-                    }
+                val targetId = envelope.targetDeviceId?.trim()?.uppercase()?.ifBlank { null }
+                if (targetId != null && !targetId.equals(currentDeviceId.trim(), ignoreCase = true)) {
+                    return Result.failure(IllegalStateException(INVALID_VIP_KEY_ERROR))
+                }
 
-                    val expiry = envelope.expiresAt?.trim()?.ifBlank { null }
-                    if (expiry != null && isDateExpired(expiry)) {
-                        return Result.failure(
-                            IllegalStateException("This VIP Config expired on $expiry")
-                        )
-                    }
-
-                    val note = envelope.adminNote?.trim()?.ifBlank { null }
-                    val stamp = System.currentTimeMillis()
-                    val importedServers = envelope.servers
-                        .filter { @Suppress("SENSELESS_COMPARISON") (it.protocol != null) }
-                        .mapIndexed { idx, node ->
-                            node.copy(
-                                id = "vip-$stamp-$idx",
-                                isProtected = true,
-                                isCustom = true,
-                                expiresAt = expiry ?: node.expiresAt,
-                                adminNote = note ?: node.adminNote,
-                                lockedDeviceId = targetId ?: node.lockedDeviceId
-                            )
-                        }
-
-                    if (importedServers.isEmpty()) {
-                        return Result.failure(IllegalArgumentException("VIP Config contains 0 valid servers"))
-                    }
-
-                    Result.success(
-                        VipImportResult(
-                            servers = importedServers,
-                            targetDeviceId = targetId,
-                            expiresAt = expiry,
-                            adminNote = note
-                        )
-                    )
-                } catch (e: IllegalStateException) {
-                    Result.failure(e)
-                } catch (e: Exception) {
-                    Result.failure(
-                        IllegalArgumentException("Failed to decrypt VIP config: \${e.localizedMessage ?: "Invalid format"}")
+                val expiry = envelope.expiresAt?.trim()?.ifBlank { null }
+                if (expiry != null && isDateExpired(expiry)) {
+                    return Result.failure(
+                        IllegalStateException("This VIP Config expired on $expiry")
                     )
                 }
-            }
 
-            // Fallback: paolock:// or plain JSON/URI inside .pao/.vip file
-            return importConfigText(trimmed, markAsCustom = true, idPrefix = "vip").fold(
-                onSuccess = { nodes ->
-                    nodes.forEach { n ->
-                        val lockId = n.lockedDeviceId?.trim()?.uppercase()?.ifBlank { null }
-                        if (lockId != null && !lockId.equals(currentDeviceId.trim(), ignoreCase = true)) {
-                            return Result.failure(
-                                IllegalStateException(
-                                    "This VIP Config is locked to Device ID $lockId (Your ID: $currentDeviceId)"
-                                )
-                            )
-                        }
-                        val exp = n.expiresAt?.trim()?.ifBlank { null }
-                        if (exp != null && isDateExpired(exp)) {
-                            return Result.failure(
-                                IllegalStateException("This VIP Config expired on $exp")
-                            )
-                        }
+                val note = envelope.adminNote?.trim()?.ifBlank { null }
+                val stamp = System.currentTimeMillis()
+                val importedServers = envelope.servers
+                    .filter { @Suppress("SENSELESS_COMPARISON") (it.protocol != null) }
+                    .mapIndexed { idx, node ->
+                        node.copy(
+                            id = "vip-$stamp-$idx",
+                            isProtected = true,
+                            isCustom = true,
+                            expiresAt = expiry ?: node.expiresAt,
+                            adminNote = note ?: node.adminNote,
+                            lockedDeviceId = targetId ?: node.lockedDeviceId
+                        )
                     }
-                    val importedNodes = nodes.map { it.copy(isCustom = true) }
-                    Result.success(VipImportResult(servers = importedNodes))
-                },
-                onFailure = { err -> Result.failure(err) }
-            )
+
+                if (importedServers.isEmpty()) {
+                    return Result.failure(IllegalArgumentException(INVALID_VIP_KEY_ERROR))
+                }
+
+                Result.success(
+                    VipImportResult(
+                        servers = importedServers,
+                        targetDeviceId = targetId,
+                        expiresAt = expiry,
+                        adminNote = note
+                    )
+                )
+            } catch (e: IllegalStateException) {
+                Result.failure(e)
+            } catch (_: Exception) {
+                Result.failure(IllegalArgumentException(INVALID_VIP_KEY_ERROR))
+            }
         }
 
         fun parseExpiryMillis(rawDate: String): Long? {
@@ -12620,10 +12585,15 @@ fun ImportVipConfigDialog(
                 context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
                     .orEmpty()
             }.onSuccess { text ->
-                rawInput = text.trim()
-                errorMsg = null
+                val trimmed = text.trim()
+                rawInput = trimmed
+                errorMsg = if (trimmed.startsWith(ServerRepository.PAOVIP_PREFIX)) {
+                    null
+                } else {
+                    ServerRepository.INVALID_VIP_KEY_ERROR
+                }
             }.onFailure {
-                errorMsg = "Failed to read selected .pao / .vip file"
+                errorMsg = ServerRepository.INVALID_VIP_KEY_ERROR
             }
         }
     }
@@ -12731,7 +12701,7 @@ fun ImportVipConfigDialog(
                         rawInput = it
                         errorMsg = null
                     },
-                    label = { Text("Encrypted VIP Payload (PAOVIP1:... or .pao/.vip content)", color = TextSecondary, fontSize = 11.sp) },
+                    label = { Text("Encrypted VIP Key (PAOVIP1:...)", color = TextSecondary, fontSize = 11.sp) },
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = NeonGreen,
                         unfocusedBorderColor = BorderSubtle,
@@ -12760,7 +12730,7 @@ fun ImportVipConfigDialog(
                     result.onSuccess { res ->
                         onImported(res)
                     }.onFailure { err ->
-                        errorMsg = err.localizedMessage ?: "Failed to decrypt VIP config"
+                        errorMsg = err.localizedMessage ?: ServerRepository.INVALID_VIP_KEY_ERROR
                     }
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = NeonGreen, contentColor = BgDeep)
