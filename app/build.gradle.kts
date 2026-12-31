@@ -100,6 +100,9 @@ dependencies {
     // Kotlin Coroutines for async network fetch, engine supervision & stats
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
+    // Google AdMob SDK (play-services-ads)
+    implementation("com.google.android.gms:play-services-ads:23.5.0")
+
     // Tooling & Testing
     debugImplementation("androidx.compose.ui:ui-tooling")
     debugImplementation("androidx.compose.ui:ui-test-manifest")

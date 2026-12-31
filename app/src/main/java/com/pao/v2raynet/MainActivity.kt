@@ -83,6 +83,7 @@ import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.Menu
+import androidx.compose.material.icons.rounded.OndemandVideo
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
@@ -163,6 +164,8 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.google.gson.Gson
+import com.pao.v2raynet.core.AdMobManager
+import com.pao.v2raynet.core.AdaptiveBannerAd
 import com.pao.v2raynet.core.CrashReporter
 import com.pao.v2raynet.core.DeviceIdManager
 import com.pao.v2raynet.core.LogEntry
@@ -172,6 +175,7 @@ import com.pao.v2raynet.core.SecurityGuard
 import com.pao.v2raynet.core.SlowDnsTunnelManager
 import com.pao.v2raynet.core.TunnelState
 import com.pao.v2raynet.core.VpnRuntimeState
+import com.pao.v2raynet.core.findActivity
 import com.pao.v2raynet.data.ServerNode
 import com.pao.v2raynet.data.ServerRepository
 import com.pao.v2raynet.data.VipImportResult
@@ -211,6 +215,7 @@ class MainActivity : ComponentActivity() {
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         )
+        AdMobManager.initialize(this)
         setContent {
             PaoV2RayTheme {
                 PaoV2RayApp()
@@ -254,6 +259,9 @@ fun PaoV2RayApp() {
     val connectedSinceMs by VpnRuntimeState.connectedSinceMs.collectAsState()
     val activeServerId by VpnRuntimeState.activeServerId.collectAsState()
     val logs by VpnRuntimeState.logs.collectAsState()
+    val isRewardedReady by AdMobManager.isRewardedReady.collectAsState()
+    val isRewardedLoading by AdMobManager.isRewardedLoading.collectAsState()
+    var expiryRefreshTick by remember { mutableStateOf(0) }
 
     var servers by remember { mutableStateOf(initialBundle.servers) }
     var selectedServer by remember {
@@ -468,8 +476,8 @@ fun PaoV2RayApp() {
             isServerListExpanded = true
             return
         }
-        val expiry = target.expiresAt?.trim()?.takeIf { it.isNotBlank() }
-        if (expiry != null && ServerRepository.isDateExpired(expiry)) {
+        if (repository.isServerExpired(target)) {
+            val expiry = target.expiresAt?.trim().orEmpty()
             VpnRuntimeState.appendLog("WARN", "VIP Config expired on $expiry — connection blocked")
             expiredVipDialogServer = target
             return
@@ -694,8 +702,8 @@ fun PaoV2RayApp() {
                     isServerListExpanded = true
                     return
                 }
-                val expiry = target.expiresAt?.trim()?.takeIf { it.isNotBlank() }
-                if (expiry != null && ServerRepository.isDateExpired(expiry)) {
+                if (repository.isServerExpired(target)) {
+                    val expiry = target.expiresAt?.trim().orEmpty()
                     VpnRuntimeState.appendLog("WARN", "VIP Config expired on $expiry — connection blocked")
                     expiredVipDialogServer = target
                     return
@@ -705,12 +713,38 @@ fun PaoV2RayApp() {
                     vpnPermissionLauncher.launch(prepareIntent)
                 } else {
                     startVpnService()
+                    context.findActivity()?.let { AdMobManager.showInterstitialAd(it) }
                 }
             }
             TunnelState.CONNECTING, TunnelState.VERIFYING, TunnelState.CONNECTED -> {
                 stopVpnService()
+                context.findActivity()?.let { AdMobManager.showInterstitialAd(it) }
             }
         }
+    }
+
+    fun watchAdForBonusTime(node: ServerNode) {
+        val activity = context.findActivity()
+        if (activity == null) {
+            Toast.makeText(context, "Ad is not available right now", Toast.LENGTH_SHORT).show()
+            return
+        }
+        AdMobManager.showRewardedAd(
+            activity = activity,
+            onUserEarnedReward = {
+                repository.addBonusTimeMillis(node, AdMobManager.REWARD_TIME_BONUS_MS)
+                expiryRefreshTick++
+                VpnRuntimeState.appendLog("OK", "+6 Hours added to ${node.name} via Rewarded Ad")
+                Toast.makeText(context, "+6 Hours added to your VPN timer!", Toast.LENGTH_LONG).show()
+            },
+            onAdUnavailable = {
+                Toast.makeText(
+                    context,
+                    "Loading ad... please try again in a moment",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        )
     }
 
     if (securityReport.isExecutionBlocked) {
@@ -804,18 +838,26 @@ fun PaoV2RayApp() {
                 )
             },
             bottomBar = {
-                BottomThreeColumnStatsRow(
-                    speedUpBps = traffic.speedUpBps,
-                    totalUpBytes = traffic.totalUpBytes,
-                    speedDownBps = traffic.speedDownBps,
-                    totalDownBytes = traffic.totalDownBytes,
-                    latencyMs = displayedLatencyMs,
-                    isOffline = tunnelState != TunnelState.CONNECTED &&
-                        selectedServer?.id?.let { pingResults.containsKey(it) && (pingResults[it] ?: 0) == 0 } == true,
-                    isTestingLatency = isTestingLatency,
-                    protocolBadge = selectedServer?.protocol?.shortBadge ?: "--",
-                    onLatencyClick = { retestLatency() }
-                )
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xFF0D141C))
+                        .navigationBarsPadding()
+                ) {
+                    BottomThreeColumnStatsRow(
+                        speedUpBps = traffic.speedUpBps,
+                        totalUpBytes = traffic.totalUpBytes,
+                        speedDownBps = traffic.speedDownBps,
+                        totalDownBytes = traffic.totalDownBytes,
+                        latencyMs = displayedLatencyMs,
+                        isOffline = tunnelState != TunnelState.CONNECTED &&
+                            selectedServer?.id?.let { pingResults.containsKey(it) && (pingResults[it] ?: 0) == 0 } == true,
+                        isTestingLatency = isTestingLatency,
+                        protocolBadge = selectedServer?.protocol?.shortBadge ?: "--",
+                        onLatencyClick = { retestLatency() }
+                    )
+                    AdaptiveBannerAd()
+                }
             }
         ) { innerPadding ->
             Box(
@@ -912,10 +954,25 @@ fun PaoV2RayApp() {
                                 }
                             )
 
-                            val activeExpiry = selectedServer?.expiresAt?.trim()?.takeIf { it.isNotBlank() }
-                            if (activeExpiry != null) {
+                            val currentNode = selectedServer
+                            val effectiveExpiryMs = remember(currentNode?.id, currentNode?.expiresAt, expiryRefreshTick) {
+                                repository.getEffectiveExpiryMillis(currentNode)
+                            }
+                            val activeExpiry = currentNode?.expiresAt?.trim().orEmpty()
+                            if (effectiveExpiryMs != null) {
                                 Spacer(modifier = Modifier.height(10.dp))
-                                VipExpirationBanner(expiresAt = activeExpiry)
+                                VipExpirationBanner(
+                                    expiresAt = activeExpiry,
+                                    overrideExpiryMillis = effectiveExpiryMs
+                                )
+                            }
+                            if (currentNode != null) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                WatchAdAddTimeButton(
+                                    isReady = isRewardedReady,
+                                    isLoading = isRewardedLoading,
+                                    onClick = { watchAdForBonusTime(currentNode) }
+                                )
                             }
                         }
 
@@ -1763,15 +1820,24 @@ private fun formatSessionDuration(totalSeconds: Long): String {
 }
 
 @Composable
-fun VipExpirationBanner(expiresAt: String) {
-    var nowMillis by remember(expiresAt) { mutableStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(expiresAt) {
+fun VipExpirationBanner(
+    expiresAt: String,
+    overrideExpiryMillis: Long? = null
+) {
+    var nowMillis by remember(expiresAt, overrideExpiryMillis) {
+        mutableStateOf(System.currentTimeMillis())
+    }
+    LaunchedEffect(expiresAt, overrideExpiryMillis) {
         while (true) {
             nowMillis = System.currentTimeMillis()
             delay(15_000L)
         }
     }
-    val status = ServerRepository.formatVipExpirationCountdown(expiresAt, nowMillis) ?: return
+    val status = ServerRepository.formatVipExpirationCountdown(
+        rawDate = expiresAt,
+        nowMillis = nowMillis,
+        overrideExpiryMillis = overrideExpiryMillis
+    ) ?: return
     val accentColor = if (status.isExpired) DisconnectedRed else NeonGreen
     val containerColor = if (status.isExpired) Color(0xFF280D11) else Color(0xFF0A2417)
     val bannerShape = RoundedCornerShape(14.dp)
@@ -1808,6 +1874,63 @@ fun VipExpirationBanner(expiresAt: String) {
                 color = accentColor,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+fun WatchAdAddTimeButton(
+    isReady: Boolean,
+    isLoading: Boolean,
+    onClick: () -> Unit
+) {
+    val buttonShape = RoundedCornerShape(14.dp)
+    val accentColor = if (isReady) NeonGreen else CyanBadge
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .shadow(
+                elevation = 10.dp,
+                shape = buttonShape,
+                ambientColor = accentColor.copy(alpha = 0.55f),
+                spotColor = accentColor.copy(alpha = 0.55f)
+            )
+            .clip(buttonShape)
+            .clickable(onClick = onClick),
+        shape = buttonShape,
+        color = if (isReady) Color(0xFF0E2A1E) else Color(0xFF0F202B),
+        border = BorderStroke(1.25.dp, accentColor.copy(alpha = 0.85f))
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
+        ) {
+            if (isLoading && !isReady) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(15.dp),
+                    color = accentColor,
+                    strokeWidth = 2.dp
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Rounded.OndemandVideo,
+                    contentDescription = "Watch Ad",
+                    tint = accentColor,
+                    modifier = Modifier.size(17.dp)
+                )
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = "+ 6 Hours (Watch Ad)",
+                color = accentColor,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.ExtraBold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
@@ -2677,9 +2800,7 @@ fun BottomThreeColumnStatsRow(
     onLatencyClick: () -> Unit = {}
 ) {
     Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .navigationBarsPadding(),
+        modifier = Modifier.fillMaxWidth(),
         color = CardSurface,
         border = BorderStroke(1.dp, BorderSubtle)
     ) {

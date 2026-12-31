@@ -569,12 +569,16 @@ export function isDateExpired(rawDate?: string): boolean {
 
 export function formatVipExpirationCountdown(
   rawDate?: string,
-  nowMillis: number = Date.now()
+  nowMillis: number = Date.now(),
+  overrideExpiryMillis?: number | null
 ): VipCountdownStatus | null {
   const clean = (rawDate || '').trim();
-  if (!clean) return null;
-  const targetMs = parseExpiryMillis(clean);
+  const targetMs =
+    typeof overrideExpiryMillis === 'number' && overrideExpiryMillis > 0
+      ? overrideExpiryMillis
+      : parseExpiryMillis(clean);
   if (targetMs === null) {
+    if (!clean) return null;
     return {
       text: `VIP Expires on: ${clean}`,
       isExpired: false,
@@ -584,7 +588,7 @@ export function formatVipExpirationCountdown(
   const diff = targetMs - nowMillis;
   if (diff <= 0) {
     return {
-      text: `VIP Expired (${clean})`,
+      text: `VIP Expired (${clean || 'Expired'})`,
       isExpired: true,
       isExpiringSoon: true,
     };

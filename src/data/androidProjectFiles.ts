@@ -116,6 +116,9 @@ dependencies {
     // Kotlin Coroutines for async network fetch, engine supervision & stats
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
+    // Google AdMob SDK (play-services-ads)
+    implementation("com.google.android.gms:play-services-ads:23.5.0")
+
     // Tooling & Testing
     debugImplementation("androidx.compose.ui:ui-tooling")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
@@ -719,6 +722,317 @@ object CrashReporter {
             }
         VpnRuntimeState.appendLog("WARN", "=== END CRASH TRACE ===")
         return true
+    }
+}
+`;
+
+export const ADMOB_MANAGER_KT = `package com.pao.v2raynet.core
+
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import com.google.android.gms.ads.AdError
+import com.google.android.gms.ads.AdListener
+import com.google.android.gms.ads.AdRequest
+import com.google.android.gms.ads.AdSize
+import com.google.android.gms.ads.AdView
+import com.google.android.gms.ads.FullScreenContentCallback
+import com.google.android.gms.ads.LoadAdError
+import com.google.android.gms.ads.MobileAds
+import com.google.android.gms.ads.interstitial.InterstitialAd
+import com.google.android.gms.ads.interstitial.InterstitialAdLoadCallback
+import com.google.android.gms.ads.rewarded.RewardedAd
+import com.google.android.gms.ads.rewarded.RewardedAdLoadCallback
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Centralized Google AdMob manager using official Google Test Ad Unit IDs.
+ * Keeps all Rewarded, Interstitial, and Adaptive Banner lifecycle handling
+ * decoupled from Xray / SSH / SlowDNS tunnel logic.
+ */
+object AdMobManager {
+
+    // Official Google Test App & Ad Unit IDs
+    const val TEST_APP_ID = "ca-app-pub-3940256099942544~3347511713"
+    const val TEST_BANNER_AD_UNIT_ID = "ca-app-pub-3940256099942544/6300978111"
+    const val TEST_INTERSTITIAL_AD_UNIT_ID = "ca-app-pub-3940256099942544/1033173712"
+    const val TEST_REWARDED_AD_UNIT_ID = "ca-app-pub-3940256099942544/5224354917"
+
+    // +6 Hours reward duration in milliseconds
+    const val REWARD_TIME_BONUS_MS = 21_600_000L
+
+    private val initialized = AtomicBoolean(false)
+
+    private var rewardedAd: RewardedAd? = null
+    private var interstitialAd: InterstitialAd? = null
+
+    private val _isRewardedReady = MutableStateFlow(false)
+    val isRewardedReady: StateFlow<Boolean> = _isRewardedReady.asStateFlow()
+
+    private val _isRewardedLoading = MutableStateFlow(false)
+    val isRewardedLoading: StateFlow<Boolean> = _isRewardedLoading.asStateFlow()
+
+    private val _isInterstitialReady = MutableStateFlow(false)
+    val isInterstitialReady: StateFlow<Boolean> = _isInterstitialReady.asStateFlow()
+
+    private var isInterstitialLoading = false
+
+    fun initialize(context: Context) {
+        val appContext = context.applicationContext
+        if (initialized.compareAndSet(false, true)) {
+            try {
+                MobileAds.initialize(appContext) {
+                    VpnRuntimeState.appendLog("INFO", "AdMob SDK initialized (test mode)")
+                    loadRewardedAd(appContext)
+                    loadInterstitialAd(appContext)
+                }
+            } catch (t: Throwable) {
+                initialized.set(false)
+                VpnRuntimeState.appendLog(
+                    "WARN",
+                    "AdMob init warning (\${t.javaClass.simpleName}): \${t.message}"
+                )
+            }
+        } else {
+            if (rewardedAd == null) loadRewardedAd(appContext)
+            if (interstitialAd == null) loadInterstitialAd(appContext)
+        }
+    }
+
+    fun loadRewardedAd(context: Context) {
+        val appContext = context.applicationContext
+        if (_isRewardedLoading.value || rewardedAd != null) return
+        _isRewardedLoading.value = true
+
+        try {
+            val request = AdRequest.Builder().build()
+            RewardedAd.load(
+                appContext,
+                TEST_REWARDED_AD_UNIT_ID,
+                request,
+                object : RewardedAdLoadCallback() {
+                    override fun onAdLoaded(ad: RewardedAd) {
+                        rewardedAd = ad
+                        _isRewardedLoading.value = false
+                        _isRewardedReady.value = true
+                    }
+
+                    override fun onAdFailedToLoad(error: LoadAdError) {
+                        rewardedAd = null
+                        _isRewardedLoading.value = false
+                        _isRewardedReady.value = false
+                        VpnRuntimeState.appendLog(
+                            "INFO",
+                            "Rewarded ad unavailable: \${error.message}"
+                        )
+                    }
+                }
+            )
+        } catch (t: Throwable) {
+            rewardedAd = null
+            _isRewardedLoading.value = false
+            _isRewardedReady.value = false
+            VpnRuntimeState.appendLog("WARN", "Rewarded ad load error: \${t.message}")
+        }
+    }
+
+    /**
+     * Shows the preloaded Rewarded Ad and invokes [onUserEarnedReward] ONLY when
+     * AdMob fires its onUserEarnedReward callback. Automatically preloads the next
+     * Rewarded Ad when dismissed or on failure.
+     */
+    fun showRewardedAd(
+        activity: Activity,
+        onUserEarnedReward: () -> Unit,
+        onAdUnavailable: () -> Unit = {}
+    ) {
+        val appContext = activity.applicationContext
+        val ad = rewardedAd
+        if (ad == null) {
+            _isRewardedReady.value = false
+            loadRewardedAd(appContext)
+            onAdUnavailable()
+            return
+        }
+
+        rewardedAd = null
+        _isRewardedReady.value = false
+
+        ad.fullScreenContentCallback = object : FullScreenContentCallback() {
+            override fun onAdDismissedFullScreenContent() {
+                loadRewardedAd(appContext)
+            }
+
+            override fun onAdFailedToShowFullScreenContent(adError: AdError) {
+                VpnRuntimeState.appendLog(
+                    "WARN",
+                    "Rewarded ad failed to show: \${adError.message}"
+                )
+                loadRewardedAd(appContext)
+                onAdUnavailable()
+            }
+        }
+
+        try {
+            ad.show(activity) { _ ->
+                // Triggered ONLY after the user finishes watching the rewarded ad
+                onUserEarnedReward()
+            }
+        } catch (t: Throwable) {
+            VpnRuntimeState.appendLog("WARN", "Rewarded ad show error: \${t.message}")
+            loadRewardedAd(appContext)
+            onAdUnavailable()
+        }
+    }
+
+    fun loadInterstitialAd(context: Context) {
+        val appContext = context.applicationContext
+        if (isInterstitialLoading || interstitialAd != null) return
+        isInterstitialLoading = true
+
+        try {
+            val request = AdRequest.Builder().build()
+            InterstitialAd.load(
+                appContext,
+                TEST_INTERSTITIAL_AD_UNIT_ID,
+                request,
+                object : InterstitialAdLoadCallback() {
+                    override fun onAdLoaded(ad: InterstitialAd) {
+                        interstitialAd = ad
+                        isInterstitialLoading = false
+                        _isInterstitialReady.value = true
+                    }
+
+                    override fun onAdFailedToLoad(error: LoadAdError) {
+                        interstitialAd = null
+                        isInterstitialLoading = false
+                        _isInterstitialReady.value = false
+                        VpnRuntimeState.appendLog(
+                            "INFO",
+                            "Interstitial ad unavailable: \${error.message}"
+                        )
+                    }
+                }
+            )
+        } catch (t: Throwable) {
+            interstitialAd = null
+            isInterstitialLoading = false
+            _isInterstitialReady.value = false
+            VpnRuntimeState.appendLog("WARN", "Interstitial ad load error: \${t.message}")
+        }
+    }
+
+    /**
+     * Displays the preloaded Interstitial Ad right after Connect/Disconnect is tapped.
+     * The caller should start/stop the VPN service independently so tunneling runs
+     * smoothly in the background without blocking on the ad.
+     */
+    fun showInterstitialAd(activity: Activity) {
+        val appContext = activity.applicationContext
+        val ad = interstitialAd
+        if (ad == null) {
+            _isInterstitialReady.value = false
+            loadInterstitialAd(appContext)
+            return
+        }
+
+        interstitialAd = null
+        _isInterstitialReady.value = false
+
+        ad.fullScreenContentCallback = object : FullScreenContentCallback() {
+            override fun onAdDismissedFullScreenContent() {
+                loadInterstitialAd(appContext)
+            }
+
+            override fun onAdFailedToShowFullScreenContent(adError: AdError) {
+                loadInterstitialAd(appContext)
+            }
+        }
+
+        try {
+            ad.show(activity)
+        } catch (t: Throwable) {
+            VpnRuntimeState.appendLog("WARN", "Interstitial ad show error: \${t.message}")
+            loadInterstitialAd(appContext)
+        }
+    }
+}
+
+tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
+
+/**
+ * Anchored adaptive Banner Ad sized dynamically to the current screen width.
+ */
+@Composable
+fun AdaptiveBannerAd(
+    modifier: Modifier = Modifier,
+    adUnitId: String = AdMobManager.TEST_BANNER_AD_UNIT_ID
+) {
+    val context = LocalContext.current
+    val configuration = LocalConfiguration.current
+    val adWidthDp = configuration.screenWidthDp.coerceAtLeast(320)
+
+    val adSize = remember(adWidthDp) {
+        AdSize.getCurrentOrientationAnchoredAdaptiveBannerAdSize(context, adWidthDp)
+    }
+
+    val adView = remember(adUnitId, adSize) {
+        AdView(context).apply {
+            this.adUnitId = adUnitId
+            setAdSize(adSize)
+            adListener = object : AdListener() {
+                override fun onAdFailedToLoad(error: LoadAdError) {
+                    VpnRuntimeState.appendLog("INFO", "Banner ad load failed: \${error.message}")
+                }
+            }
+            try {
+                loadAd(AdRequest.Builder().build())
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    DisposableEffect(adView) {
+        onDispose {
+            try {
+                adView.destroy()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 50.dp)
+            .background(Color(0xFF0D141C)),
+        contentAlignment = Alignment.Center
+    ) {
+        AndroidView(
+            modifier = Modifier.fillMaxWidth(),
+            factory = { adView }
+        )
     }
 }
 `;
@@ -5365,6 +5679,53 @@ class ServerRepository(context: Context) {
         prefs.edit().putBoolean(KEY_AUTO_RECONNECT_ENABLED, enabled).apply()
     }
 
+    private fun loadExtendedExpiryMap(): MutableMap<String, Long> {
+        val raw = prefs.getString(KEY_EXTENDED_EXPIRY_MAP, null) ?: return mutableMapOf()
+        return try {
+            val type = object : TypeToken<Map<String, Long>>() {}.type
+            val parsed: Map<String, Long>? = gson.fromJson(raw, type)
+            parsed?.toMutableMap() ?: mutableMapOf()
+        } catch (_: Exception) {
+            mutableMapOf()
+        }
+    }
+
+    fun getExtendedExpiryMillis(serverId: String?): Long? {
+        val key = serverId?.trim()?.takeIf { it.isNotBlank() } ?: return null
+        return loadExtendedExpiryMap()[key]?.takeIf { it > 0L }
+    }
+
+    fun getEffectiveExpiryMillis(node: ServerNode?): Long? {
+        if (node == null) return null
+        val baseMs = node.expiresAt?.trim()?.takeIf { it.isNotBlank() }?.let { parseExpiryMillis(it) }
+        val extendedMs = getExtendedExpiryMillis(node.id)
+        return when {
+            baseMs != null && extendedMs != null -> maxOf(baseMs, extendedMs)
+            extendedMs != null -> extendedMs
+            else -> baseMs
+        }
+    }
+
+    fun isServerExpired(node: ServerNode): Boolean {
+        val effectiveMs = getEffectiveExpiryMillis(node) ?: return false
+        return System.currentTimeMillis() > effectiveMs
+    }
+
+    /**
+     * Adds [bonusMs] (default 6 hours = 21,600,000 ms) to the server's remaining
+     * expiration timer and persists it locally so it survives app restarts.
+     */
+    fun addBonusTimeMillis(node: ServerNode, bonusMs: Long = 21_600_000L): Long {
+        val now = System.currentTimeMillis()
+        val currentMs = getEffectiveExpiryMillis(node)
+        val anchorMs = if (currentMs != null && currentMs > now) currentMs else now
+        val nextExpiryMs = anchorMs + bonusMs.coerceAtLeast(0L)
+        val map = loadExtendedExpiryMap()
+        map[node.id] = nextExpiryMs
+        prefs.edit().putString(KEY_EXTENDED_EXPIRY_MAP, gson.toJson(map)).apply()
+        return nextExpiryMs
+    }
+
     fun getCustomServers(): List<ServerNode> {
         val raw = prefs.getString(KEY_CUSTOM_SERVERS_JSON, null) ?: return emptyList()
         return try {
@@ -5705,6 +6066,7 @@ class ServerRepository(context: Context) {
         private const val KEY_SYNCED_REMOTE_VERSION = "synced_remote_version"
         private const val KEY_WAKE_LOCK_ENABLED = "wake_lock_enabled"
         private const val KEY_AUTO_RECONNECT_ENABLED = "auto_reconnect_enabled"
+        private const val KEY_EXTENDED_EXPIRY_MAP = "vip_extended_expiry_map_json"
         private const val PAOLOCK_PREFIX = "paolock://"
         const val PAOVIP_PREFIX = "PAOVIP1:"
         private const val PAOVIP_URI_PREFIX = "paovip://"
@@ -6367,18 +6729,24 @@ class ServerRepository(context: Context) {
 
         fun formatVipExpirationCountdown(
             rawDate: String?,
-            nowMillis: Long = System.currentTimeMillis()
+            nowMillis: Long = System.currentTimeMillis(),
+            overrideExpiryMillis: Long? = null
         ): VipCountdownStatus? {
-            val clean = rawDate?.trim()?.takeIf { it.isNotBlank() } ?: return null
-            val targetMs = parseExpiryMillis(clean) ?: return VipCountdownStatus(
-                text = "VIP Expires on: $clean",
-                isExpired = false,
-                isExpiringSoon = false
-            )
+            val clean = rawDate?.trim().orEmpty()
+            val targetMs = overrideExpiryMillis ?: clean.takeIf { it.isNotBlank() }?.let { parseExpiryMillis(it) }
+            if (targetMs == null) {
+                if (clean.isBlank()) return null
+                return VipCountdownStatus(
+                    text = "VIP Expires on: $clean",
+                    isExpired = false,
+                    isExpiringSoon = false
+                )
+            }
             val diff = targetMs - nowMillis
             if (diff <= 0L) {
+                val label = clean.ifBlank { "Expired" }
                 return VipCountdownStatus(
-                    text = "VIP Expired ($clean)",
+                    text = "VIP Expired ($label)",
                     isExpired = true,
                     isExpiringSoon = true
                 )
@@ -7325,6 +7693,7 @@ import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.Menu
+import androidx.compose.material.icons.rounded.OndemandVideo
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
@@ -7405,6 +7774,8 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.google.gson.Gson
+import com.pao.v2raynet.core.AdMobManager
+import com.pao.v2raynet.core.AdaptiveBannerAd
 import com.pao.v2raynet.core.CrashReporter
 import com.pao.v2raynet.core.DeviceIdManager
 import com.pao.v2raynet.core.LogEntry
@@ -7414,6 +7785,7 @@ import com.pao.v2raynet.core.SecurityGuard
 import com.pao.v2raynet.core.SlowDnsTunnelManager
 import com.pao.v2raynet.core.TunnelState
 import com.pao.v2raynet.core.VpnRuntimeState
+import com.pao.v2raynet.core.findActivity
 import com.pao.v2raynet.data.ServerNode
 import com.pao.v2raynet.data.ServerRepository
 import com.pao.v2raynet.data.VipImportResult
@@ -7453,6 +7825,7 @@ class MainActivity : ComponentActivity() {
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         )
+        AdMobManager.initialize(this)
         setContent {
             PaoV2RayTheme {
                 PaoV2RayApp()
@@ -7496,6 +7869,9 @@ fun PaoV2RayApp() {
     val connectedSinceMs by VpnRuntimeState.connectedSinceMs.collectAsState()
     val activeServerId by VpnRuntimeState.activeServerId.collectAsState()
     val logs by VpnRuntimeState.logs.collectAsState()
+    val isRewardedReady by AdMobManager.isRewardedReady.collectAsState()
+    val isRewardedLoading by AdMobManager.isRewardedLoading.collectAsState()
+    var expiryRefreshTick by remember { mutableStateOf(0) }
 
     var servers by remember { mutableStateOf(initialBundle.servers) }
     var selectedServer by remember {
@@ -7710,8 +8086,8 @@ fun PaoV2RayApp() {
             isServerListExpanded = true
             return
         }
-        val expiry = target.expiresAt?.trim()?.takeIf { it.isNotBlank() }
-        if (expiry != null && ServerRepository.isDateExpired(expiry)) {
+        if (repository.isServerExpired(target)) {
+            val expiry = target.expiresAt?.trim().orEmpty()
             VpnRuntimeState.appendLog("WARN", "VIP Config expired on $expiry — connection blocked")
             expiredVipDialogServer = target
             return
@@ -7936,8 +8312,8 @@ fun PaoV2RayApp() {
                     isServerListExpanded = true
                     return
                 }
-                val expiry = target.expiresAt?.trim()?.takeIf { it.isNotBlank() }
-                if (expiry != null && ServerRepository.isDateExpired(expiry)) {
+                if (repository.isServerExpired(target)) {
+                    val expiry = target.expiresAt?.trim().orEmpty()
                     VpnRuntimeState.appendLog("WARN", "VIP Config expired on $expiry — connection blocked")
                     expiredVipDialogServer = target
                     return
@@ -7947,12 +8323,38 @@ fun PaoV2RayApp() {
                     vpnPermissionLauncher.launch(prepareIntent)
                 } else {
                     startVpnService()
+                    context.findActivity()?.let { AdMobManager.showInterstitialAd(it) }
                 }
             }
             TunnelState.CONNECTING, TunnelState.VERIFYING, TunnelState.CONNECTED -> {
                 stopVpnService()
+                context.findActivity()?.let { AdMobManager.showInterstitialAd(it) }
             }
         }
+    }
+
+    fun watchAdForBonusTime(node: ServerNode) {
+        val activity = context.findActivity()
+        if (activity == null) {
+            Toast.makeText(context, "Ad is not available right now", Toast.LENGTH_SHORT).show()
+            return
+        }
+        AdMobManager.showRewardedAd(
+            activity = activity,
+            onUserEarnedReward = {
+                repository.addBonusTimeMillis(node, AdMobManager.REWARD_TIME_BONUS_MS)
+                expiryRefreshTick++
+                VpnRuntimeState.appendLog("OK", "+6 Hours added to \${node.name} via Rewarded Ad")
+                Toast.makeText(context, "+6 Hours added to your VPN timer!", Toast.LENGTH_LONG).show()
+            },
+            onAdUnavailable = {
+                Toast.makeText(
+                    context,
+                    "Loading ad... please try again in a moment",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        )
     }
 
     if (securityReport.isExecutionBlocked) {
@@ -8046,18 +8448,26 @@ fun PaoV2RayApp() {
                 )
             },
             bottomBar = {
-                BottomThreeColumnStatsRow(
-                    speedUpBps = traffic.speedUpBps,
-                    totalUpBytes = traffic.totalUpBytes,
-                    speedDownBps = traffic.speedDownBps,
-                    totalDownBytes = traffic.totalDownBytes,
-                    latencyMs = displayedLatencyMs,
-                    isOffline = tunnelState != TunnelState.CONNECTED &&
-                        selectedServer?.id?.let { pingResults.containsKey(it) && (pingResults[it] ?: 0) == 0 } == true,
-                    isTestingLatency = isTestingLatency,
-                    protocolBadge = selectedServer?.protocol?.shortBadge ?: "--",
-                    onLatencyClick = { retestLatency() }
-                )
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xFF0D141C))
+                        .navigationBarsPadding()
+                ) {
+                    BottomThreeColumnStatsRow(
+                        speedUpBps = traffic.speedUpBps,
+                        totalUpBytes = traffic.totalUpBytes,
+                        speedDownBps = traffic.speedDownBps,
+                        totalDownBytes = traffic.totalDownBytes,
+                        latencyMs = displayedLatencyMs,
+                        isOffline = tunnelState != TunnelState.CONNECTED &&
+                            selectedServer?.id?.let { pingResults.containsKey(it) && (pingResults[it] ?: 0) == 0 } == true,
+                        isTestingLatency = isTestingLatency,
+                        protocolBadge = selectedServer?.protocol?.shortBadge ?: "--",
+                        onLatencyClick = { retestLatency() }
+                    )
+                    AdaptiveBannerAd()
+                }
             }
         ) { innerPadding ->
             Box(
@@ -8154,10 +8564,25 @@ fun PaoV2RayApp() {
                                 }
                             )
 
-                            val activeExpiry = selectedServer?.expiresAt?.trim()?.takeIf { it.isNotBlank() }
-                            if (activeExpiry != null) {
+                            val currentNode = selectedServer
+                            val effectiveExpiryMs = remember(currentNode?.id, currentNode?.expiresAt, expiryRefreshTick) {
+                                repository.getEffectiveExpiryMillis(currentNode)
+                            }
+                            val activeExpiry = currentNode?.expiresAt?.trim().orEmpty()
+                            if (effectiveExpiryMs != null) {
                                 Spacer(modifier = Modifier.height(10.dp))
-                                VipExpirationBanner(expiresAt = activeExpiry)
+                                VipExpirationBanner(
+                                    expiresAt = activeExpiry,
+                                    overrideExpiryMillis = effectiveExpiryMs
+                                )
+                            }
+                            if (currentNode != null) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                WatchAdAddTimeButton(
+                                    isReady = isRewardedReady,
+                                    isLoading = isRewardedLoading,
+                                    onClick = { watchAdForBonusTime(currentNode) }
+                                )
                             }
                         }
 
@@ -9005,15 +9430,24 @@ private fun formatSessionDuration(totalSeconds: Long): String {
 }
 
 @Composable
-fun VipExpirationBanner(expiresAt: String) {
-    var nowMillis by remember(expiresAt) { mutableStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(expiresAt) {
+fun VipExpirationBanner(
+    expiresAt: String,
+    overrideExpiryMillis: Long? = null
+) {
+    var nowMillis by remember(expiresAt, overrideExpiryMillis) {
+        mutableStateOf(System.currentTimeMillis())
+    }
+    LaunchedEffect(expiresAt, overrideExpiryMillis) {
         while (true) {
             nowMillis = System.currentTimeMillis()
             delay(15_000L)
         }
     }
-    val status = ServerRepository.formatVipExpirationCountdown(expiresAt, nowMillis) ?: return
+    val status = ServerRepository.formatVipExpirationCountdown(
+        rawDate = expiresAt,
+        nowMillis = nowMillis,
+        overrideExpiryMillis = overrideExpiryMillis
+    ) ?: return
     val accentColor = if (status.isExpired) DisconnectedRed else NeonGreen
     val containerColor = if (status.isExpired) Color(0xFF280D11) else Color(0xFF0A2417)
     val bannerShape = RoundedCornerShape(14.dp)
@@ -9050,6 +9484,63 @@ fun VipExpirationBanner(expiresAt: String) {
                 color = accentColor,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+fun WatchAdAddTimeButton(
+    isReady: Boolean,
+    isLoading: Boolean,
+    onClick: () -> Unit
+) {
+    val buttonShape = RoundedCornerShape(14.dp)
+    val accentColor = if (isReady) NeonGreen else CyanBadge
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .shadow(
+                elevation = 10.dp,
+                shape = buttonShape,
+                ambientColor = accentColor.copy(alpha = 0.55f),
+                spotColor = accentColor.copy(alpha = 0.55f)
+            )
+            .clip(buttonShape)
+            .clickable(onClick = onClick),
+        shape = buttonShape,
+        color = if (isReady) Color(0xFF0E2A1E) else Color(0xFF0F202B),
+        border = BorderStroke(1.25.dp, accentColor.copy(alpha = 0.85f))
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
+        ) {
+            if (isLoading && !isReady) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(15.dp),
+                    color = accentColor,
+                    strokeWidth = 2.dp
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Rounded.OndemandVideo,
+                    contentDescription = "Watch Ad",
+                    tint = accentColor,
+                    modifier = Modifier.size(17.dp)
+                )
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = "+ 6 Hours (Watch Ad)",
+                color = accentColor,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.ExtraBold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
@@ -9919,9 +10410,7 @@ fun BottomThreeColumnStatsRow(
     onLatencyClick: () -> Unit = {}
 ) {
     Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .navigationBarsPadding(),
+        modifier = Modifier.fillMaxWidth(),
         color = CardSurface,
         border = BorderStroke(1.dp, BorderSubtle)
     ) {
@@ -12716,6 +13205,11 @@ export const ANDROID_MANIFEST_XML = `<?xml version="1.0" encoding="utf-8"?>
         android:supportsRtl="true"
         android:theme="@style/Theme.PaoV2RayNet">
 
+        <!-- Google AdMob App ID (Official Google Test App ID) -->
+        <meta-data
+            android:name="com.google.android.gms.ads.APPLICATION_ID"
+            android:value="ca-app-pub-3940256099942544~3347511713" />
+
         <activity
             android:name=".MainActivity"
             android:exported="true"
@@ -12788,6 +13282,10 @@ export const PROGUARD_RULES = `# Enable aggressive R8 obfuscation & shrinking fo
 -dontwarn org.ietf.jgss.**
 -dontwarn okhttp3.**
 -dontwarn okio.**
+
+# Keep Google Mobile Ads (AdMob) SDK classes intact
+-keep class com.google.android.gms.ads.** { *; }
+-dontwarn com.google.android.gms.ads.**
 
 # Strip verbose debug logs in release builds
 -assumenosideeffects class android.util.Log {
@@ -13247,6 +13745,15 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     summary:
       'Global UncaughtExceptionHandler saving fatal crash stacktraces to SharedPreferences and restoring them to Connection Log.',
     content: CRASH_REPORTER_KT,
+  },
+  {
+    path: 'app/src/main/java/com/pao/v2raynet/core/AdMobManager.kt',
+    name: 'AdMobManager.kt',
+    group: 'VPN Engine Core',
+    language: 'kotlin',
+    summary:
+      'Google AdMob SDK manager (official Test IDs) handling Rewarded (+6h), Interstitial (Connect/Disconnect), and Adaptive Banner ads.',
+    content: ADMOB_MANAGER_KT,
   },
   {
     path: 'app/src/main/java/com/pao/v2raynet/core/VpnRuntimeState.kt',

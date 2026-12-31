@@ -29,6 +29,10 @@
 -dontwarn okhttp3.**
 -dontwarn okio.**
 
+# Keep Google Mobile Ads (AdMob) SDK classes intact
+-keep class com.google.android.gms.ads.** { *; }
+-dontwarn com.google.android.gms.ads.**
+
 # Strip verbose debug logs in release builds
 -assumenosideeffects class android.util.Log {
     public static boolean isLoggable(java.lang.String, int);
