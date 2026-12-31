@@ -110,44 +110,6 @@ jobs:
           build_dnstt "x86_64" "amd64" "" "$NDK_BIN/x86_64-linux-android24-clang"
           build_dnstt "x86" "386" "" "$NDK_BIN/i686-linux-android24-clang"
 
-      - name: Download ZiVPN-compatible libhysteria.so (zahidbd2/udp-zivpn)
-        run: |
-          set -euo pipefail
-          FALLBACK_TAG="udp-zivpn_1.4.9"
-          LATEST_TAG=$(curl -fsSL "https://api.github.com/repos/zahidbd2/udp-zivpn/releases/latest" \
-            | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)
-          RELEASE_TAG="${LATEST_TAG:-$FALLBACK_TAG}"
-          echo "Using zahidbd2/udp-zivpn release tag: ${RELEASE_TAG} (fallback: ${FALLBACK_TAG})"
-
-          download_zivpn() {
-            local ABI="$1"
-            local ASSET="$2"
-            local OUT_DIR="$GITHUB_WORKSPACE/app/src/main/jniLibs/$ABI"
-            local OUT_FILE="$OUT_DIR/libhysteria.so"
-            mkdir -p "$OUT_DIR"
-
-            local URL_PRIMARY="https://github.com/zahidbd2/udp-zivpn/releases/download/${RELEASE_TAG}/${ASSET}"
-            local URL_FALLBACK="https://github.com/zahidbd2/udp-zivpn/releases/download/${FALLBACK_TAG}/${ASSET}"
-
-            echo "Downloading ${ASSET} -> jniLibs/${ABI}/libhysteria.so"
-            if ! curl -fsSL -L -o "$OUT_FILE" "$URL_PRIMARY"; then
-              echo "Primary download failed (${URL_PRIMARY}), trying fallback (${URL_FALLBACK})..."
-              curl -fsSL -L -o "$OUT_FILE" "$URL_FALLBACK"
-            fi
-
-            chmod 755 "$OUT_FILE"
-            test -s "$OUT_FILE"
-            ls -lh "$OUT_FILE"
-            file "$OUT_FILE" || true
-          }
-
-          download_zivpn "arm64-v8a" "udp-zivpn-linux-arm64"
-          download_zivpn "armeabi-v7a" "udp-zivpn-linux-arm"
-          download_zivpn "x86_64" "udp-zivpn-linux-amd64"
-
-          # Log supported CLI flags from the x86_64 binary for CI diagnostics
-          timeout 2 "$GITHUB_WORKSPACE/app/src/main/jniLibs/x86_64/libhysteria.so" --help 2>&1 || true
-
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:

@@ -36,7 +36,7 @@ import javax.net.ssl.SSLSocketFactory
 
 /**
  * Shared real connectivity & latency verification engine used by BOTH [com.pao.v2raynet.service.PaoVpnService]
- * (for the active tunnel's bottom LATENCY card) and "Ping All" across all 6 protocols:
+ * (for the active tunnel's bottom LATENCY card) and "Ping All" across all 5 protocols:
  *
  * - Single HTTP 204 probe implementation: `http://cp.cloudflare.com/generate_204` with fallback
  *   to `https://www.gstatic.com/generate_204` (TLS) — returning real RTT in ms ONLY when HTTP 204
@@ -174,7 +174,6 @@ object RealLatencyTester {
                 VpnProtocol.SHADOWSOCKS -> measureXrayHttp204(context, resolvedNode)
                 VpnProtocol.SSH -> measureSshHttp204(resolvedNode, physicalNetwork)
                 VpnProtocol.SLOWDNS -> measureSlowDnsHttp204(context, resolvedNode)
-                VpnProtocol.ZIVPN -> measureZiVpnHttp204(context, resolvedNode, physicalNetwork)
             }
         }
 
@@ -662,113 +661,6 @@ object RealLatencyTester {
             }
         }
         return 0
-    }
-
-    private fun measureZiVpnHttp204(
-        context: Context,
-        node: ServerNode,
-        physicalNetwork: Network?
-    ): Int {
-        val endpoint = ZiVpnTunnelManager.parseEndpoint(node.host, node.portRange, node.port)
-        val password = node.password?.trim().orEmpty()
-        if (endpoint.cleanHost.isBlank() || password.isBlank()) return 0
-
-        val binaryFile = try {
-            ZiVpnTunnelManager.resolveHysteriaBinary(context.applicationInfo.nativeLibraryDir)
-        } catch (_: Throwable) {
-            return 0
-        }
-
-        val resolvedIp = if (physicalNetwork != null) {
-            try {
-                val addrs = physicalNetwork.getAllByName(endpoint.cleanHost)
-                addrs.firstOrNull { it is Inet4Address }?.hostAddress
-                    ?: addrs.firstOrNull()?.hostAddress
-                    ?: endpoint.cleanHost
-            } catch (_: Throwable) {
-                ZiVpnTunnelManager.resolveServerIp(endpoint.cleanHost) ?: endpoint.cleanHost
-            }
-        } else {
-            ZiVpnTunnelManager.resolveServerIp(endpoint.cleanHost) ?: endpoint.cleanHost
-        }
-
-        val obfs = node.obfs?.trim()?.takeIf { it.isNotBlank() }
-        val freePort = findFreeLocalPort() ?: return 0
-
-        val configJson = ZiVpnTunnelManager.buildClientConfigJson(
-            serverHost = resolvedIp.ifBlank { endpoint.cleanHost },
-            portSpec = endpoint.portSpec,
-            obfs = obfs,
-            password = password,
-            listenHost = LOCALHOST,
-            listenPort = freePort
-        )
-
-        context.filesDir.mkdirs()
-        val tempConfig = File(context.filesDir, "zivpn_ping_${UUID.randomUUID()}.json")
-        val deadlineMs = System.currentTimeMillis() + TIMEOUT_MS
-        var process: Process? = null
-        var drainThread: Thread? = null
-        val watchdogFuture = watchdogExecutor.scheduleStop({
-            destroyProcess(process)
-        }, TIMEOUT_MS)
-
-        return try {
-            tempConfig.writeText(configJson.toString(), Charsets.UTF_8)
-            try { tempConfig.setReadable(true, false) } catch (_: Throwable) {}
-            val helpOutput = ZiVpnTunnelManager.probeHelpOutput(binaryFile, context.filesDir)
-            val scan = ZiVpnTunnelManager.scanBinaryStrings(binaryFile)
-            val effectivePortSpec = ZiVpnTunnelManager.resolveEffectivePortSpec(endpoint.portSpec)
-            val serverAddr = ZiVpnTunnelManager.formatServerAddress(
-                resolvedIp.ifBlank { endpoint.cleanHost },
-                effectivePortSpec
-            )
-            val candidates = ZiVpnTunnelManager.buildCliCandidates(
-                binaryFile = binaryFile,
-                configFile = tempConfig,
-                helpOutput = helpOutput,
-                serverAddress = serverAddr,
-                inlineConfigJson = configJson.toString(),
-                discoveredSubcommand = scan.discoveredSubcommand
-            )
-            var started = false
-            for ((index, cmd) in candidates.withIndex()) {
-                val proc = ProcessBuilder(cmd)
-                    .directory(context.filesDir)
-                    .redirectErrorStream(true)
-                    .apply {
-                        ZiVpnTunnelManager.configureAndroidGoEnv(environment(), context.filesDir)
-                    }
-                    .start()
-                process = proc
-                drainThread = drainProcessOutput(proc)
-
-                val listenBudget = remainingMs(deadlineMs).coerceAtMost(4000)
-                if (waitForLocalPort(LOCALHOST, freePort, listenBudget, proc)) {
-                    started = true
-                    break
-                }
-                val aliveAfter = proc.isAlive
-                destroyProcess(proc)
-                try { drainThread?.interrupt() } catch (_: Throwable) {}
-                if (aliveAfter || index == candidates.lastIndex) break
-            }
-            if (!started) {
-                return 0
-            }
-
-            val httpBudget = remainingMs(deadlineMs).toLong()
-            if (httpBudget < 500L) return 0
-            val check = verifyHttp204ThroughSocks(LOCALHOST, freePort, httpBudget)
-            if (check.ok) check.latencyMs else 0
-        } catch (_: Throwable) {
-            0
-        } finally {
-            watchdogFuture.cancel(true)
-            destroyProcess(process)
-            try { drainThread?.interrupt() } catch (_: Throwable) {}
-            try { tempConfig.delete() } catch (_: Throwable) {}
-        }
     }
 
     private fun readFully(inp: InputStream, dest: ByteArray) {

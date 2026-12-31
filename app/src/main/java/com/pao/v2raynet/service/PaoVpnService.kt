@@ -6,7 +6,6 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.net.IpPrefix
 import android.net.TrafficStats
 import android.net.VpnService
 import android.os.Build
@@ -23,11 +22,8 @@ import com.pao.v2raynet.core.RealLatencyTester
 import com.pao.v2raynet.core.SecurityGuard
 import com.pao.v2raynet.core.SlowDnsTunnelManager
 import com.pao.v2raynet.core.SshWsTunnelManager
-import com.pao.v2raynet.core.TunnelDiagnosticError
 import com.pao.v2raynet.core.TunnelState
 import com.pao.v2raynet.core.VpnRuntimeState
-import com.pao.v2raynet.core.ZiVpnExecutionException
-import com.pao.v2raynet.core.ZiVpnTunnelManager
 import com.pao.v2raynet.data.ServerNode
 import com.pao.v2raynet.data.VpnProtocol
 import hev.htproxy.TProxyService
@@ -44,8 +40,6 @@ import libv2ray.CoreCallbackHandler
 import libv2ray.CoreController
 import libv2ray.Libv2ray
 import java.io.File
-import java.net.Inet4Address
-import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 
@@ -67,7 +61,6 @@ class PaoVpnService : VpnService() {
     private var coreController: CoreController? = null
     private var sshTunnelManager: SshWsTunnelManager? = null
     private var slowDnsTunnelManager: SlowDnsTunnelManager? = null
-    private var ziVpnTunnelManager: ZiVpnTunnelManager? = null
 
     @Volatile
     private var tproxyStarted = false
@@ -270,27 +263,8 @@ class PaoVpnService : VpnService() {
                     throw IllegalStateException("Libv2ray.initCoreEnv failed: ${buildThrowableSummary(t)}", t)
                 }
 
-                var excludeVpsIp: String? = null
-                // Step 1: Start local SOCKS5 proxy on 127.0.0.1:10808 (Xray-core, SSH WS, SlowDNS, or ZiVPN UDP)
+                // Step 1: Start local SOCKS5 proxy on 127.0.0.1:10808 (Xray-core, SSH WS, or SlowDNS)
                 when (node.protocol) {
-                    VpnProtocol.ZIVPN -> {
-                        val endpoint = ZiVpnTunnelManager.parseEndpoint(node.host, node.portRange, node.port)
-                        val effectivePortSpec = ZiVpnTunnelManager.resolveEffectivePortSpec(endpoint.portSpec)
-                        val obfsDisplay = node.obfs?.trim()?.takeIf { it.isNotBlank() } ?: ZiVpnTunnelManager.DEFAULT_OBFS
-                        excludeVpsIp = ZiVpnTunnelManager.resolveServerIp(endpoint.cleanHost)
-                        VpnRuntimeState.appendLog(
-                            "ZIVPN",
-                            "[1/3] Starting ZiVPN UDP (${ZiVpnTunnelManager.formatServerAddress(endpoint.cleanHost, effectivePortSpec)}, protocol=udp, obfs=$obfsDisplay, ip=${excludeVpsIp ?: "unresolved"}) -> 127.0.0.1:10808"
-                        )
-                        val ziMgr = ZiVpnTunnelManager(this@PaoVpnService)
-                        ziVpnTunnelManager = ziMgr
-                        ziMgr.start(node, preResolvedIp = excludeVpsIp)
-                        waitForLocalSocksPort(ConfigGenerator.LOCAL_SOCKS_HOST, ConfigGenerator.LOCAL_SOCKS_PORT)
-                        VpnRuntimeState.appendLog(
-                            "OK",
-                            "ZiVPN UDP SOCKS5 listening on ${ConfigGenerator.LOCAL_SOCKS_HOST}:${ConfigGenerator.LOCAL_SOCKS_PORT}"
-                        )
-                    }
                     VpnProtocol.SLOWDNS -> {
                         val dnsDisplay = node.dnsResolver?.takeIf { it.isNotBlank() } ?: "1.1.1.1:53"
                         val nsDisplay = node.nameserver?.takeIf { it.isNotBlank() } ?: node.host
@@ -359,23 +333,7 @@ class PaoVpnService : VpnService() {
                         "WARN",
                         "Connectivity check failed (${check.endpoint}): $detail — auto-disconnecting"
                     )
-                    val errorMessage = if (node.protocol == VpnProtocol.ZIVPN) {
-                        val ziOut = ziVpnTunnelManager?.getLastDiagnosticOutput()?.takeIf { it.isNotBlank() }
-                        val ziHelp = ziVpnTunnelManager?.getLastHelpOutput()?.takeIf { it.isNotBlank() }
-                        VpnRuntimeState.setDiagnosticError(
-                            TunnelDiagnosticError(
-                                title = "ZiVPN HTTP 204 Failed",
-                                command = "HTTP 204 check via 127.0.0.1:10808",
-                                exitStatus = detail,
-                                processOutput = ziOut ?: "(no stdout/stderr output)",
-                                helpOutput = ziHelp ?: "(empty output from libhysteria.so -h)"
-                            )
-                        )
-                        "ZiVPN HTTP 204 failed — tap for full log"
-                    } else {
-                        VpnRuntimeState.CONNECTION_FAILED_MESSAGE
-                    }
-                    VpnRuntimeState.setConnectionError(errorMessage)
+                    VpnRuntimeState.setConnectionError(VpnRuntimeState.CONNECTION_FAILED_MESSAGE)
                     stopAllTunnels(userInitiated = false, preserveError = true)
                     stopForegroundCompat()
                     stopSelf()
@@ -387,12 +345,12 @@ class PaoVpnService : VpnService() {
                     "Real HTTP ${check.statusCode} verified in ${check.latencyMs}ms (${check.bytesReceived}B received via ${check.endpoint})"
                 )
 
-                // Step 3: Establish Android VPN TUN interface with self-exclusion & VPS IP loop prevention
+                // Step 3: Establish Android VPN TUN interface with self-exclusion loop prevention
                 VpnRuntimeState.appendLog(
                     "CORE",
-                    "[3/4] Establishing VPN TUN (10.0.0.2/24, DNS 8.8.8.8 / 1.1.1.1${excludeVpsIp?.let { ", excl=$it" } ?: ""})..."
+                    "[3/4] Establishing VPN TUN (10.0.0.2/24, DNS 8.8.8.8 / 1.1.1.1)..."
                 )
-                val tunPfd = establishVpnTun(node, excludeVpsIp)
+                val tunPfd = establishVpnTun(node)
                     ?: throw IllegalStateException("VpnService.Builder.establish() returned null")
                 vpnInterface = tunPfd
 
@@ -448,8 +406,7 @@ class PaoVpnService : VpnService() {
                     protocolName = node.protocol.displayName,
                     useCustomTunnelCounters = (
                         node.protocol == VpnProtocol.SSH ||
-                            node.protocol == VpnProtocol.SLOWDNS ||
-                            node.protocol == VpnProtocol.ZIVPN
+                            node.protocol == VpnProtocol.SLOWDNS
                         )
                 )
             } catch (ce: CancellationException) {
@@ -459,18 +416,7 @@ class PaoVpnService : VpnService() {
                 if (activeAutoReconnectEnabled && wasSessionConnected && !userRequestedStop) {
                     scheduleAutoReconnect("Tunnel error: ${t.javaClass.simpleName}")
                 } else {
-                    val errorMessage = when {
-                        t is ZiVpnExecutionException -> {
-                            VpnRuntimeState.setDiagnosticError(t.diagnostic)
-                            "${t.message ?: "ZiVPN failed"} — tap for full log"
-                        }
-                        node.protocol == VpnProtocol.ZIVPN -> {
-                            t.message?.trim()?.takeIf { it.isNotBlank() }
-                                ?: buildThrowableSummary(t)
-                        }
-                        else -> VpnRuntimeState.CONNECTION_FAILED_MESSAGE
-                    }
-                    VpnRuntimeState.setConnectionError(errorMessage)
+                    VpnRuntimeState.setConnectionError(VpnRuntimeState.CONNECTION_FAILED_MESSAGE)
                     stopAllTunnels(userInitiated = false, preserveError = true)
                     stopForegroundCompat()
                     stopSelf()
@@ -687,52 +633,14 @@ class PaoVpnService : VpnService() {
         throw IllegalStateException("Local SOCKS5 $host:$port did not start listening")
     }
 
-    private fun establishVpnTun(
-        node: ServerNode,
-        excludeServerIp: String? = null
-    ): ParcelFileDescriptor? {
+    private fun establishVpnTun(node: ServerNode): ParcelFileDescriptor? {
         val builder = Builder()
             .setSession("PAO READY NET")
             .setMtu(1500)
             .addAddress("10.0.0.2", 24)
             .addDnsServer("8.8.8.8")
             .addDnsServer("1.1.1.1")
-
-        val cleanExclude = excludeServerIp?.trim()?.takeIf { it.isNotBlank() }
-        if (cleanExclude != null) {
-            var excludedViaApi = false
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                try {
-                    val addr = InetAddress.getByName(cleanExclude)
-                    val prefixLen = if (addr is Inet4Address) 32 else 128
-                    val prefix = IpPrefix(addr, prefixLen)
-                    builder.addRoute("0.0.0.0", 0)
-                    builder.excludeRoute(prefix)
-                    excludedViaApi = true
-                    VpnRuntimeState.appendLog(
-                        "ZIVPN",
-                        "Excluded VPS IP $cleanExclude/$prefixLen from VPN TUN route (excludeRoute)"
-                    )
-                } catch (t: Throwable) {
-                    VpnRuntimeState.appendLog(
-                        "WARN",
-                        "excludeRoute($cleanExclude) failed, falling back to CIDR complement routes: ${buildThrowableSummary(t)}"
-                    )
-                }
-            }
-            if (!excludedViaApi) {
-                val complementRoutes = ZiVpnTunnelManager.computeIpv4ComplementRoutes(cleanExclude)
-                complementRoutes.forEach { (netIp, prefixLen) ->
-                    builder.addRoute(netIp, prefixLen)
-                }
-                VpnRuntimeState.appendLog(
-                    "ZIVPN",
-                    "Excluded VPS IP $cleanExclude/32 from VPN TUN via ${complementRoutes.size} CIDR route(s)"
-                )
-            }
-        } else {
-            builder.addRoute("0.0.0.0", 0)
-        }
+            .addRoute("0.0.0.0", 0)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             builder.setMetered(false)
@@ -782,7 +690,6 @@ class PaoVpnService : VpnService() {
                     val dropped = when (protocol) {
                         VpnProtocol.SSH -> sshTunnelManager?.isAlive() == false
                         VpnProtocol.SLOWDNS -> slowDnsTunnelManager?.isAlive() == false
-                        VpnProtocol.ZIVPN -> ziVpnTunnelManager?.isAlive() == false
                         else -> false
                     }
                     if (dropped && !userRequestedStop) {
@@ -951,13 +858,6 @@ class PaoVpnService : VpnService() {
             tproxyStarted = false
         }
         closeDetachedTunFd()
-
-        try {
-            ziVpnTunnelManager?.stop()
-        } catch (t: Throwable) {
-            VpnRuntimeState.appendLog("WARN", "ZiVPN tunnel stop warning: ${buildThrowableSummary(t)}")
-        }
-        ziVpnTunnelManager = null
 
         try {
             slowDnsTunnelManager?.stop()

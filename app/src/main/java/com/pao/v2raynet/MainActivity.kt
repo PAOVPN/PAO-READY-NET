@@ -172,7 +172,6 @@ import com.pao.v2raynet.core.SecurityGuard
 import com.pao.v2raynet.core.SlowDnsTunnelManager
 import com.pao.v2raynet.core.TunnelState
 import com.pao.v2raynet.core.VpnRuntimeState
-import com.pao.v2raynet.core.ZiVpnTunnelManager
 import com.pao.v2raynet.data.ServerNode
 import com.pao.v2raynet.data.ServerRepository
 import com.pao.v2raynet.data.VipImportResult
@@ -252,8 +251,6 @@ fun PaoV2RayApp() {
     val verifiedLatencyMs by VpnRuntimeState.verifiedLatencyMs.collectAsState()
     val isTestingLatency by VpnRuntimeState.isTestingLatency.collectAsState()
     val connectionError by VpnRuntimeState.connectionError.collectAsState()
-    val diagnosticError by VpnRuntimeState.diagnosticError.collectAsState()
-    var showDiagnosticDialog by remember { mutableStateOf(false) }
     val connectedSinceMs by VpnRuntimeState.connectedSinceMs.collectAsState()
     val activeServerId by VpnRuntimeState.activeServerId.collectAsState()
     val logs by VpnRuntimeState.logs.collectAsState()
@@ -373,15 +370,9 @@ fun PaoV2RayApp() {
         }
     }
 
-    LaunchedEffect(diagnosticError) {
-        if (diagnosticError != null) {
-            showDiagnosticDialog = true
-        }
-    }
-
     LaunchedEffect(connectionError) {
         val err = connectionError
-        if (!err.isNullOrBlank() && diagnosticError == null) {
+        if (!err.isNullOrBlank()) {
             Toast.makeText(context, err, Toast.LENGTH_LONG).show()
         }
     }
@@ -797,7 +788,7 @@ fun PaoV2RayApp() {
                 },
                 onOpenFacebook = {
                     scope.launch { drawerState.close() }
-                    openExternalUrl("https://www.facebook.com/HiInternets")
+                    openExternalUrl("https://www.facebook.com/HiInternetOfficial")
                 }
             )
         }
@@ -952,11 +943,7 @@ fun PaoV2RayApp() {
                                         .fillMaxWidth()
                                         .clip(RoundedCornerShape(12.dp))
                                         .clickable {
-                                            if (diagnosticError != null) {
-                                                showDiagnosticDialog = true
-                                            } else {
-                                                VpnRuntimeState.clearConnectionError()
-                                            }
+                                            VpnRuntimeState.clearConnectionError()
                                         },
                                     shape = RoundedCornerShape(12.dp),
                                     color = Color(0xFF280D11),
@@ -998,29 +985,6 @@ fun PaoV2RayApp() {
                 }
             }
         }
-    }
-
-    if (showDiagnosticDialog && diagnosticError != null) {
-        ZiVpnDiagnosticDialog(
-            diagnostic = diagnosticError!!,
-            onCopyAll = {
-                val diag = diagnosticError!!
-                val fullText = buildString {
-                    appendLine(diag.title)
-                    appendLine("Command: ${diag.command}")
-                    appendLine("Status: ${diag.exitStatus}")
-                    appendLine()
-                    appendLine("=== PROCESS OUTPUT (STDERR / STDOUT) ===")
-                    appendLine(diag.processOutput)
-                    appendLine()
-                    appendLine("=== libhysteria.so -h ===")
-                    appendLine(diag.helpOutput)
-                }
-                clipboard.setText(AnnotatedString(fullText))
-                Toast.makeText(context, "Diagnostic log copied", Toast.LENGTH_SHORT).show()
-            },
-            onDismiss = { showDiagnosticDialog = false }
-        )
     }
 
     if (expiredVipDialogServer != null) {
@@ -1380,16 +1344,12 @@ fun PaoNavigationDrawerSheet(
                     icon = Icons.AutoMirrored.Rounded.Send,
                     title = "Join Telegram",
                     iconTint = Color(0xFF29B6F6),
-                    badgeText = "@HiInternets",
-                    badgeColor = TextSecondary,
                     onClick = onOpenTelegram
                 )
                 DrawerActionRow(
                     icon = Icons.Rounded.Public,
                     title = "Facebook",
                     iconTint = Color(0xFF448AFF),
-                    badgeText = "HiInternets",
-                    badgeColor = TextSecondary,
                     onClick = onOpenFacebook
                 )
             }
@@ -1623,7 +1583,7 @@ fun TopHeaderBar(
                 }
                 Spacer(modifier = Modifier.height(1.dp))
                 Text(
-                    text = "Xray • SSH • SlowDNS • ZiVPN",
+                    text = "Xray • SSH • SlowDNS",
                     color = TextSecondary,
                     fontSize = 11.sp,
                     maxLines = 1,
@@ -1993,11 +1953,6 @@ fun ServerNodeSelectorSection(
     onDeleteServer: (ServerNode) -> Unit,
     onSelectServer: (ServerNode) -> Unit
 ) {
-    var activeFilter by remember { mutableStateOf<VpnProtocol?>(null) }
-    val filteredServers = remember(servers, activeFilter) {
-        if (activeFilter == null) servers else servers.filter { it.protocol == activeFilter }
-    }
-
     Column(modifier = Modifier.fillMaxWidth()) {
         // Header row: SERVER NODE (count) + Ping All button + Synced <date>
         Row(
@@ -2264,30 +2219,7 @@ fun ServerNodeSelectorSection(
                         }
                     }
 
-                    // Protocol Filters
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        FilterChipButton(
-                            label = "All",
-                            selected = activeFilter == null,
-                            onClick = { activeFilter = null }
-                        )
-                        VpnProtocol.entries.forEach { protocol ->
-                            FilterChipButton(
-                                label = protocol.shortBadge,
-                                selected = activeFilter == protocol,
-                                onClick = { activeFilter = protocol }
-                            )
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(8.dp))
-
-                    if (filteredServers.isEmpty()) {
+                    if (servers.isEmpty()) {
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -2295,21 +2227,17 @@ fun ServerNodeSelectorSection(
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
                             Text(
-                                text = if (servers.isEmpty()) "No Servers Loaded" else "No Matching Servers",
+                                text = "No Servers Loaded",
                                 color = TextPrimary,
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.Bold
                             )
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = if (servers.isEmpty()) {
-                                    if (isAdminMode) {
-                                        "Tap Add / Import above or Update Servers at top-right."
-                                    } else {
-                                        "Tap Update Servers at top-right or Import VIP Config from the menu."
-                                    }
+                                text = if (isAdminMode) {
+                                    "Tap Add / Import above or Update Servers at top-right."
                                 } else {
-                                    "Switch protocol filter to All."
+                                    "Tap Update Servers at top-right or Import VIP Config from the menu."
                                 },
                                 color = TextSecondary,
                                 fontSize = 11.sp,
@@ -2323,7 +2251,7 @@ fun ServerNodeSelectorSection(
                                 .heightIn(max = 250.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            items(filteredServers, key = { it.id }) { node ->
+                            items(servers, key = { it.id }) { node ->
                                 val isSelected = selectedServer != null && node.id == selectedServer.id
                                 Surface(
                                     modifier = Modifier
@@ -3012,8 +2940,7 @@ fun AddImportServerBottomSheet(
     var sshPassword by remember(editingNode) {
         val initialPass = if (
             editingNode?.protocol == VpnProtocol.SSH ||
-            editingNode?.protocol == VpnProtocol.SLOWDNS ||
-            editingNode?.protocol == VpnProtocol.ZIVPN
+            editingNode?.protocol == VpnProtocol.SLOWDNS
         ) {
             editingNode.password.orEmpty()
         } else {
@@ -3056,26 +2983,6 @@ fun AddImportServerBottomSheet(
     }
     var detectedSimDnsList by remember {
         mutableStateOf<List<String>>(emptyList())
-    }
-
-    // ZiVPN UDP (Hysteria) state
-    var zivpnPortSpec by remember(editingNode) {
-        mutableStateOf(
-            if (editingNode?.protocol == VpnProtocol.ZIVPN) {
-                editingNode.portRange?.takeIf { it.isNotBlank() } ?: ZiVpnTunnelManager.DEFAULT_PORT_RANGE
-            } else {
-                ZiVpnTunnelManager.DEFAULT_PORT_RANGE
-            }
-        )
-    }
-    var zivpnObfs by remember(editingNode) {
-        mutableStateOf(
-            if (editingNode?.protocol == VpnProtocol.ZIVPN) {
-                editingNode.obfs?.trim()?.takeIf { it.isNotBlank() } ?: ZiVpnTunnelManager.DEFAULT_OBFS
-            } else {
-                ZiVpnTunnelManager.DEFAULT_OBFS
-            }
-        )
     }
 
     val openConfigFileLauncher = rememberLauncherForActivityResult(
@@ -3159,7 +3066,7 @@ fun AddImportServerBottomSheet(
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "VLESS • VMess • Shadowsocks • SSH WS • SlowDNS • ZiVPN UDP • .pao/.vip",
+                        text = "VLESS • VMess • Shadowsocks • SSH WS • SlowDNS • .pao/.vip",
                         color = TextSecondary,
                         fontSize = 11.sp
                     )
@@ -3246,7 +3153,7 @@ fun AddImportServerBottomSheet(
                             },
                             placeholder = {
                                 Text(
-                                    "vless://uuid@host:80?type=ws&security=none&host=cdn.host#VLESS-80\nssh://user:pass@host:80?proxy=cdn.host:80#SSH-WS\nslowdns://ns.example.com?dns=1.1.1.1:53&mode=udp&pubkey=KEY#SlowDNS\nzivpn://pass@vps.ip:5667?obfs=zivpn#ZiVPN-UDP",
+                                    "vless://uuid@host:80?type=ws&security=none&host=cdn.host#VLESS-80\nssh://user:pass@host:80?proxy=cdn.host:80#SSH-WS\nslowdns://ns.example.com?dns=1.1.1.1:53&mode=udp&pubkey=KEY#SlowDNS",
                                     color = TextMuted,
                                     fontSize = 11.sp
                                 )
@@ -3431,7 +3338,7 @@ fun AddImportServerBottomSheet(
                             modifier = Modifier.fillMaxWidth()
                         )
 
-                        if (selectedProtocol != VpnProtocol.SLOWDNS && selectedProtocol != VpnProtocol.ZIVPN) {
+                        if (selectedProtocol != VpnProtocol.SLOWDNS) {
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 OutlinedTextField(
                                     value = serverHost,
@@ -3492,98 +3399,6 @@ fun AddImportServerBottomSheet(
                                     }
                                 }
                             }
-                        }
-
-                        if (selectedProtocol == VpnProtocol.ZIVPN) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedTextField(
-                                    value = serverHost,
-                                    onValueChange = { serverHost = it },
-                                    label = { Text("Server IP / Host", color = TextSecondary, fontSize = 11.sp) },
-                                    placeholder = { Text("vps.example.com or 1.2.3.4", color = TextMuted, fontSize = 11.sp) },
-                                    colors = fieldColors,
-                                    singleLine = true,
-                                    modifier = Modifier.weight(1.5f)
-                                )
-                                OutlinedTextField(
-                                    value = zivpnPortSpec,
-                                    onValueChange = { zivpnPortSpec = it.filter { ch -> ch.isDigit() || ch == '-' }.take(11) },
-                                    label = { Text("Port / Range", color = TextSecondary, fontSize = 11.sp) },
-                                    placeholder = { Text("5667 or 6000-19999", color = TextMuted, fontSize = 10.sp) },
-                                    colors = fieldColors,
-                                    singleLine = true,
-                                    modifier = Modifier.weight(1f)
-                                )
-                            }
-
-                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text(
-                                    text = "Quick ZiVPN Port",
-                                    color = TextSecondary,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .horizontalScroll(rememberScrollState()),
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    listOf("5667", "6000-19999", "36712").forEach { qp ->
-                                        FilterChipButton(
-                                            label = qp,
-                                            selected = zivpnPortSpec == qp,
-                                            onClick = { zivpnPortSpec = qp }
-                                        )
-                                    }
-                                }
-                            }
-
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedTextField(
-                                    value = sshPassword,
-                                    onValueChange = { sshPassword = it },
-                                    label = { Text("Password (auth_str)", color = TextSecondary, fontSize = 11.sp) },
-                                    placeholder = { Text("ZiVPN password", color = TextMuted, fontSize = 11.sp) },
-                                    visualTransformation = if (showSshPassword) {
-                                        VisualTransformation.None
-                                    } else {
-                                        PasswordVisualTransformation()
-                                    },
-                                    trailingIcon = {
-                                        IconButton(onClick = { showSshPassword = !showSshPassword }) {
-                                            Icon(
-                                                imageVector = if (showSshPassword) {
-                                                    Icons.Rounded.VisibilityOff
-                                                } else {
-                                                    Icons.Rounded.Visibility
-                                                },
-                                                contentDescription = "Toggle ZiVPN Password Visibility",
-                                                tint = TextSecondary,
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                        }
-                                    },
-                                    colors = fieldColors,
-                                    singleLine = true,
-                                    modifier = Modifier.weight(1.3f)
-                                )
-                                OutlinedTextField(
-                                    value = zivpnObfs,
-                                    onValueChange = { zivpnObfs = it },
-                                    label = { Text("Obfs (Default: zivpn)", color = TextSecondary, fontSize = 11.sp) },
-                                    placeholder = { Text("zivpn", color = TextMuted, fontSize = 11.sp) },
-                                    colors = fieldColors,
-                                    singleLine = true,
-                                    modifier = Modifier.weight(0.9f)
-                                )
-                            }
-
-                            Text(
-                                text = "Runs libhysteria.so -c zivpn_client.json client (server=<IP>:6000-19999, obfs=zivpn, auth+auth_str, insecure=true, 100 Mbps, SOCKS5 127.0.0.1:10808).",
-                                color = TextMuted,
-                                fontSize = 10.sp
-                            )
                         }
 
                         if (selectedProtocol == VpnProtocol.SLOWDNS) {
@@ -3759,8 +3574,6 @@ fun AddImportServerBottomSheet(
                                     modifier = Modifier.weight(1.2f)
                                 )
                             }
-                        } else if (selectedProtocol == VpnProtocol.ZIVPN) {
-                            // Dedicated ZiVPN UDP inputs are rendered above
                         } else if (selectedProtocol == VpnProtocol.SSH) {
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 OutlinedTextField(
@@ -4106,47 +3919,6 @@ fun AddImportServerBottomSheet(
 
                         Button(
                             onClick = {
-                                if (selectedProtocol == VpnProtocol.ZIVPN) {
-                                    val cleanPass = sshPassword.trim()
-                                    val cleanObfs = zivpnObfs.trim().ifBlank { ZiVpnTunnelManager.DEFAULT_OBFS }
-                                    val rawPortSpec = zivpnPortSpec.trim().ifBlank { ZiVpnTunnelManager.DEFAULT_PORT_RANGE }
-                                    val endpoint = ZiVpnTunnelManager.parseEndpoint(serverHost, rawPortSpec)
-                                    val cleanHost = endpoint.cleanHost
-                                    if (cleanHost.isBlank()) {
-                                        formError = "Please enter Server IP / Host"
-                                        return@Button
-                                    }
-                                    if (!ZiVpnTunnelManager.isValidPortSpec(rawPortSpec)) {
-                                        formError = "Port must be 1-65535 or a range like 6000-19999"
-                                        return@Button
-                                    }
-                                    if (cleanPass.isBlank()) {
-                                        formError = "Please enter ZiVPN Password (auth_str)"
-                                        return@Button
-                                    }
-                                    val primaryPort = endpoint.primaryPort
-                                    val normalizedSpec = ZiVpnTunnelManager.resolveEffectivePortSpec(endpoint.portSpec)
-                                    val resolvedName = serverName.trim().ifBlank { "ZiVPN $cleanHost" }
-                                    val resolvedCode = ServerRepository.detectCountryCode(resolvedName, cleanHost, editingNode?.countryCode)
-                                    val node = ServerNode(
-                                        id = editingNode?.id ?: "custom-${System.currentTimeMillis()}",
-                                        name = resolvedName,
-                                        countryCode = resolvedCode,
-                                        countryName = resolvedCode.ifBlank { "UN" }.uppercase(),
-                                        protocol = VpnProtocol.ZIVPN,
-                                        host = cleanHost,
-                                        port = primaryPort,
-                                        portRange = normalizedSpec,
-                                        password = cleanPass,
-                                        obfs = cleanObfs,
-                                        subtitle = "ZiVPN UDP • :$normalizedSpec • obfs=$cleanObfs",
-                                        pingMs = editingNode?.pingMs ?: 0,
-                                        isProtected = editingNode?.isProtected ?: false,
-                                        isCustom = true
-                                    )
-                                    onSaveServers(listOf(node))
-                                    return@Button
-                                }
                                 if (selectedProtocol == VpnProtocol.SLOWDNS) {
                                     val cleanResolver = slowDnsResolver.trim()
                                     val cleanNs = slowDnsNameserver.trim()
@@ -5286,7 +5058,7 @@ fun DeveloperLogsDialog(
                             val color = when (entry.level) {
                                 "OK" -> NeonGreen
                                 "WARN" -> DisconnectedRed
-                                "CORE", "SLOWDNS", "ZIVPN" -> CyanBadge
+                                "CORE", "SLOWDNS" -> CyanBadge
                                 else -> TextSecondary
                             }
                             Text(
@@ -5637,143 +5409,6 @@ fun VipExpiredDialog(
                 )
                 Spacer(modifier = Modifier.width(6.dp))
                 Text("Telegram Support", fontWeight = FontWeight.ExtraBold)
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Close", color = TextSecondary)
-            }
-        }
-    )
-}
-
-@Composable
-fun ZiVpnDiagnosticDialog(
-    diagnostic: com.pao.v2raynet.core.TunnelDiagnosticError,
-    onCopyAll: () -> Unit,
-    onDismiss: () -> Unit
-) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = CardSurface,
-        titleContentColor = TextPrimary,
-        textContentColor = TextSecondary,
-        title = {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                    imageVector = Icons.Rounded.Warning,
-                    contentDescription = null,
-                    tint = DisconnectedRed,
-                    modifier = Modifier.size(20.dp)
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = diagnostic.title,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 15.sp
-                )
-            }
-        },
-        text = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 420.dp)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Surface(
-                    shape = RoundedCornerShape(8.dp),
-                    color = BgDeep,
-                    border = BorderStroke(1.dp, DisconnectedRed.copy(alpha = 0.45f))
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Text(
-                            text = diagnostic.exitStatus,
-                            color = DisconnectedRed,
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Text(
-                            text = diagnostic.command,
-                            color = TextSecondary,
-                            fontSize = 10.sp,
-                            fontFamily = FontFamily.Monospace
-                        )
-                    }
-                }
-
-                Text(
-                    text = "STDERR / STDOUT",
-                    color = NeonGreen,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.ExtraBold
-                )
-                Surface(
-                    shape = RoundedCornerShape(8.dp),
-                    color = BgDeep,
-                    border = BorderStroke(1.dp, BorderSubtle)
-                ) {
-                    SelectionContainer {
-                        Text(
-                            text = diagnostic.processOutput,
-                            color = Color(0xFFFFC1C1),
-                            fontSize = 10.sp,
-                            fontFamily = FontFamily.Monospace,
-                            lineHeight = 14.sp,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(10.dp)
-                        )
-                    }
-                }
-
-                Text(
-                    text = "libhysteria.so -h",
-                    color = CyanBadge,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.ExtraBold
-                )
-                Surface(
-                    shape = RoundedCornerShape(8.dp),
-                    color = BgDeep,
-                    border = BorderStroke(1.dp, BorderSubtle)
-                ) {
-                    SelectionContainer {
-                        Text(
-                            text = diagnostic.helpOutput,
-                            color = TextPrimary,
-                            fontSize = 10.sp,
-                            fontFamily = FontFamily.Monospace,
-                            lineHeight = 14.sp,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(10.dp)
-                        )
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = onCopyAll,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = NeonGreen,
-                    contentColor = BgDeep
-                )
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.ContentCopy,
-                    contentDescription = null,
-                    modifier = Modifier.size(15.dp)
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text("Copy Log", fontWeight = FontWeight.ExtraBold)
             }
         },
         dismissButton = {
